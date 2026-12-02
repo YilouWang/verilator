@@ -54,6 +54,7 @@ class LinkParseVisitor final : public VNVisitor {
     AstNodeModule* m_valueModp = nullptr;  // Module to move initial values into
     AstNodeModule* m_modp = nullptr;  // Current module
     bool m_inInterface = false;  // True when inside interface declaration
+    bool m_inWaitCond = false;  // True when inside wait condition
     AstNodeProcedure* m_procedurep = nullptr;  // Current procedure
     AstNodeFTask* m_ftaskp = nullptr;  // Current task
     AstRSProd* m_rsProdp = nullptr;  // Current randsequence production
@@ -97,6 +98,33 @@ class LinkParseVisitor final : public VNVisitor {
             nodep->fileline(new FileLine{nodep->fileline()});
         }
         m_filelines.insert(nodep->fileline());
+        if (VN_IS(nodep, NodeStmt)) checkEndRunOn(nodep);
+    }
+
+    void checkEndRunOn(AstNode* nodep) {
+        // Statement run on after an 'end' that starts its line, with the
+        // following line indented deeper, as if the statement were
+        // e.g. the body of an 'else' that is missing
+        FileLine* const flp = nodep->fileline();
+        const std::string prefix = flp->sourcePrefix(flp->firstColumn());
+        const std::string::size_type prefixPos = prefix.find_first_not_of(" \t");
+        // Intionally doesn't match end with tab, as unsure what is intent
+        if (prefixPos == std::string::npos
+            || prefix.compare(prefixPos, std::strlen("end "), "end ") != 0)
+            return;
+        // Statement starts after "end[ \t]+"
+        if (prefix.find_first_not_of(" \t", prefixPos + std::strlen("end")) != std::string::npos)
+            return;
+        const std::string prefixIndent = prefix.substr(0, prefixPos);
+        const std::string nextSource = flp->sourceNextLine();
+        const std::string::size_type nextPos = nextSource.find_first_not_of(" \t\n");
+        if (nextPos == std::string::npos) return;  // Blank line
+        const std::string nextIndent = nextSource.substr(0, nextPos);
+        if (nextIndent.size() <= prefixIndent.size()
+            || nextIndent.compare(0, prefixPos, prefixIndent) != 0)
+            return;
+        nodep->v3warn(MISINDENT, "Misleading indentation, was 'end' intended to be 'end else'?\n"
+                                     << nodep->warnContextPrimary());
     }
 
     string nameFromTypedef(AstNode* nodep) {
@@ -121,6 +149,14 @@ class LinkParseVisitor final : public VNVisitor {
         VL_RESTORER(m_dtypep);
         m_dtypep = nodep;
         iterateChildren(nodep);
+    }
+    // Warn if a packed dimension is a C-style '[size]', which the grammar accepts
+    static void warnPackedSize(const AstRange* rangep) {
+        if (rangep && rangep->fromBracket()) {
+            rangep->v3warn(
+                NONSTD, "Non-standard C-style packed dimension '[size]' (IEEE 1800-2023 7.4.1)\n"
+                            << rangep->warnMore() << "... Suggest use equivalent '[0:size-1]'");
+        }
     }
 
     bool nestedIfBegin(AstGenBlock* nodep) {  // Point at begin inside the GenIf/GenCaseItem
@@ -206,12 +242,12 @@ class LinkParseVisitor final : public VNVisitor {
         // V3LinkDot hasn't run yet, so have VAR for pre-IEEE 'input' and
         // separate var for pre-IEEE 'integer'.
         std::unordered_map<std::string, AstVar*> portNames;
-        for (AstNode* nodep = nodeListp; nodep; nodep = nodep->nextp()) {
+        for (AstNode* const nodep : VNList<AstNode>{nodeListp}) {
             if (AstVar* const varp = VN_CAST(nodep, Var)) {
                 if (varp->isIO() && !varp->isFuncReturn()) portNames.emplace(varp->name(), varp);
             }
         }
-        for (AstNode* nodep = nodeListp; nodep; nodep = nodep->nextp()) {
+        for (AstNode* const nodep : VNList<AstNode>{nodeListp}) {
             if (AstVar* const varp = VN_CAST(nodep, Var)) {
                 if (varp->isIO()) continue;
                 const auto it = portNames.find(varp->name());
@@ -296,6 +332,10 @@ class LinkParseVisitor final : public VNVisitor {
         iterateChildren(nodep);
     }
     void visit(AstNodeDType* nodep) override { visitIterateNodeDType(nodep); }
+    void visit(AstPackArrayDType* nodep) override {
+        warnPackedSize(nodep->rangep());
+        visitIterateNodeDType(nodep);
+    }
     void visit(AstConstraint* nodep) override {
         v3Global.useRandomizeMethods(true);
         iterateChildren(nodep);
@@ -361,11 +401,13 @@ class LinkParseVisitor final : public VNVisitor {
             refp->name(AstClass::embeddedCovergroupTypeName(refp->name()));
         }
         if (nodep->valuep()) nodep->hasUserInit(true);
+        // Lifetime is of variables (IEEE 1800-2023 6.21). Parameters and genvars are constants,
+        // so static, also in classes and automatic functions.
+        if (nodep->isParam() || nodep->isGenVar()) nodep->lifetime(VLifetime::STATIC_IMPLICIT);
         // IEEE 1800-2023 6.21: for loop variables are automatic. verilog.y is
         // responsible for marking those.
         if (nodep->valuep() && nodep->lifetime().isNone() && m_lifetime.isStatic()
             && !nodep->isIO()
-            && !nodep->isParam()
             // In task, or a procedure but not Initial/Final as executed only once
             && ((m_ftaskp && !m_ftaskp->lifetime().isStaticExplicit()) || m_procedurep)) {
             if (VN_IS(m_modp, Module) && m_ftaskp) {
@@ -810,7 +852,12 @@ class LinkParseVisitor final : public VNVisitor {
     }
     void visit(AstWait* nodep) override {
         cleanFileline(nodep);
-        iterateChildren(nodep);
+        {
+            VL_RESTORER(m_inWaitCond);
+            m_inWaitCond = true;
+            iterate(nodep->condp());
+        }
+        iterateAndNextNull(nodep->stmtsp());
         if (nodep->condp()->isZero()) {
             // Special case "wait(0)" we won't throw WAITCONST as user wrote
             // it that way with presumed intent - UVM does this.
@@ -818,6 +865,36 @@ class LinkParseVisitor final : public VNVisitor {
             newfl->warnOff(V3ErrorCode::WAITCONST, true);
             nodep->fileline(newfl);
         }
+    }
+    void visit(AstNodeAssign* nodep) override {
+        cleanFileline(nodep);
+        if (!m_inWaitCond) {
+            iterateChildren(nodep);
+            return;
+        }
+        nodep->v3error("Assignment operator not allowed in a wait statement condition "
+                       "(IEEE 1800-2023 11.3.6)\n"
+                       << nodep->warnMore()
+                       << "... Suggest move the assignment out of the wait condition");
+        AstConst* const newp = new AstConst{nodep->fileline(), AstConst::BitFalse{}};
+        nodep->replaceWith(new AstStmtExpr{nodep->fileline(), newp});
+        VL_DO_DANGLING(pushDeletep(nodep), nodep);
+    }
+    void visit(AstNodeUniop* nodep) override {
+        cleanFileline(nodep);
+        if (!m_inWaitCond
+            || !(VN_IS(nodep, PostInc) || VN_IS(nodep, PostDec) || VN_IS(nodep, PreInc)
+                 || VN_IS(nodep, PreDec))) {
+            iterateChildren(nodep);
+            return;
+        }
+        nodep->v3error(
+            "Pre/post increment/decrement operator not allowed in a wait statement condition "
+            "(IEEE 1800-2023 11.3.6)\n"
+            << nodep->warnMore()
+            << "... Suggest move the increment or decrement out of the wait condition");
+        nodep->replaceWith(new AstConst{nodep->fileline(), AstConst::BitFalse{}});
+        VL_DO_DANGLING(pushDeletep(nodep), nodep);
     }
     void visit(AstNodeModule* nodep) override {
         ++m_statModules;
@@ -890,6 +967,16 @@ class LinkParseVisitor final : public VNVisitor {
     }
     void visit(AstCover* nodep) override { visitIterateNoValueMod(nodep); }
     void visit(AstRestrict* nodep) override { visitIterateNoValueMod(nodep); }
+    void visit(AstPropSpec* nodep) override {
+        cleanFileline(nodep);
+        AstSClocked* const clockedp = VN_CAST(nodep->propp(), SClocked);
+        if (clockedp && !nodep->sensesp()) {
+            nodep->addSensesp(clockedp->sensesp()->unlinkFrBackWithNext());
+            clockedp->replaceWith(clockedp->exprp()->unlinkFrBack());
+            VL_DO_DANGLING(pushDeletep(clockedp), clockedp);
+        }
+        iterateChildren(nodep);
+    }
 
     void visit(AstGenBlock* nodep) override {
         V3Control::applyCoverageBlock(m_modp, nodep);
@@ -908,6 +995,8 @@ class LinkParseVisitor final : public VNVisitor {
         } else if (nodep->name() == "" && (VN_IS(backp, GenCaseItem) || VN_IS(backp, GenIf))
                    && !nestedIf) {
             assignGenBlkNum = m_genblkAbove;
+            // A generate block even without begin-end, so a hierarchy level (IEEE 1800-2023 27.5)
+            nodep->implied(false);
         }
         if (assignGenBlkNum != -1) {
             nodep->name("genblk" + cvtToStr(assignGenBlkNum));
@@ -1020,6 +1109,11 @@ class LinkParseVisitor final : public VNVisitor {
         iterateChildren(nodep);
         if (VN_IS(nodep->lhsp(), ParseRef) && nodep->lhsp()->name() == "super"
             && VN_IS(nodep->rhsp(), New)) {
+            if (!m_ftaskp || m_ftaskp->name() != "new") {
+                nodep->rhsp()->v3error(
+                    "'super.new' only allowed in a class constructor (IEEE 1800-2023 8.15)");
+                return;
+            }
             // Look for other statements until hit function start
             AstNode* scanp = nodep;
             // Skip over the New's statement
@@ -1092,9 +1186,13 @@ class LinkParseVisitor final : public VNVisitor {
         cleanFileline(nodep);
         iterateChildren(nodep);
         AstAlways* const alwaysp = VN_CAST(nodep->backp(), Always);
-        if (alwaysp && alwaysp->keyword() == VAlwaysKwd::ALWAYS_COMB) {
-            alwaysp->v3error("Event control statements not legal under always_comb "
-                             "(IEEE 1800-2023 9.2.2.2.2)\n"
+        if (alwaysp
+            && (alwaysp->keyword() == VAlwaysKwd::ALWAYS_COMB
+                || alwaysp->keyword() == VAlwaysKwd::ALWAYS_LATCH)) {
+            const bool isLatch = alwaysp->keyword() == VAlwaysKwd::ALWAYS_LATCH;
+            alwaysp->v3error("Event control statements not legal under "
+                             << alwaysp->keyword().ascii() << " (IEEE 1800-2023 "
+                             << (isLatch ? "9.2.2.3" : "9.2.2.2.2") << ")\n"
                              << alwaysp->warnMore() << "... Suggest use a normal 'always'");
             VL_DO_DANGLING(nodep->unlinkFrBack()->deleteTree(), nodep);
         } else if (alwaysp && !alwaysp->sentreep()) {
@@ -1199,6 +1297,7 @@ class LinkParseVisitor final : public VNVisitor {
         if (nodep->keyword() == VBasicDTypeKwd::CVOID) {
             nodep->v3warn(E_UNSUPPORTED, "Unsupported: void (for tagged unions)");
         }
+        warnPackedSize(nodep->rangep());
         cleanFileline(nodep);
         iterateChildren(nodep);
     }
@@ -1210,7 +1309,7 @@ class LinkParseVisitor final : public VNVisitor {
     // unwritten.
     static void addArgMemberCopies(AstFunc* funcp, AstNode* argsp, bool readOnlyRefs) {
         AstNodeStmt* copiesp = nullptr;
-        for (AstNode* argp = argsp; argp; argp = argp->nextp()) {
+        for (AstNode* const argp : VNList<AstNode>{argsp}) {
             AstVar* const origVarp = VN_AS(argp, Var);
             AstVar* const paramp = origVarp->cloneTree(false);
             FileLine* const fl = new FileLine{paramp->fileline()};

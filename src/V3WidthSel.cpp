@@ -228,14 +228,13 @@ class WidthSelVisitor final : public VNVisitor {
         AstNodeDType* const ddtypep = fromdata.m_dtypep;
         const VNumRange fromRange = fromdata.m_fromRange;
         UINFO(6, "  ddtypep " << ddtypep);
-        if (const AstUnpackArrayDType* const adtypep = VN_CAST(ddtypep, UnpackArrayDType)) {
+        if (VN_IS(ddtypep, UnpackArrayDType)) {
             // SELBIT(array, index) -> ARRAYSEL(array, index)
             AstNodeExpr* subp = rhsp;
             if (fromRange.lo() != 0 || fromRange.hi() < 0) {
                 subp = newSubNeg(subp, fromRange.lo());
             }
             AstArraySel* const newp = new AstArraySel{nodep->fileline(), fromp, subp};
-            newp->dtypeFrom(adtypep->subDTypep());  // Need to strip off array reference
             UINFOTREE(9, newp, "", "SELBTn");
             nodep->replaceWith(newp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
@@ -267,46 +266,32 @@ class WidthSelVisitor final : public VNVisitor {
             UINFOTREE(9, newp, "", "SELBTn");
             nodep->replaceWith(newp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
-        } else if (const AstAssocArrayDType* const adtypep = VN_CAST(ddtypep, AssocArrayDType)) {
+        } else if (VN_IS(ddtypep, AssocArrayDType)) {
             // SELBIT(array, index) -> ASSOCSEL(array, index)
             AstAssocSel* const newp = new AstAssocSel{nodep->fileline(), fromp, rhsp};
-            newp->dtypeFrom(adtypep->subDTypep());  // Need to strip off array reference
             UINFOTREE(9, newp, "", "SELBTn");
             nodep->replaceWith(newp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
-        } else if (const AstWildcardArrayDType* const adtypep
-                   = VN_CAST(ddtypep, WildcardArrayDType)) {
+        } else if (VN_IS(ddtypep, WildcardArrayDType)) {
             // SELBIT(array, index) -> WILDCARDSEL(array, index)
             AstWildcardSel* const newp = new AstWildcardSel{nodep->fileline(), fromp, rhsp};
-            newp->dtypeFrom(adtypep->subDTypep());  // Need to strip off array reference
             UINFOTREE(9, newp, "", "SELBTn");
             nodep->replaceWith(newp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
-        } else if (const AstDynArrayDType* const adtypep = VN_CAST(ddtypep, DynArrayDType)) {
-            // SELBIT(array, index) -> CMETHODCALL(queue, "at", index)
-            const VCMethod method
-                = nodep->access().isWriteOrRW() ? VCMethod::ARRAY_AT_WRITE : VCMethod::ARRAY_AT;
-            AstCMethodHard* const newp
-                = new AstCMethodHard{nodep->fileline(), fromp, method, rhsp};
-            newp->dtypeFrom(adtypep->subDTypep());  // Need to strip off queue reference
+        } else if (VN_IS(ddtypep, DynArrayDType)) {
+            // SELBIT(array, index) -> DYNARRAYSEL(array, index)
+            AstDynArraySel* const newp = new AstDynArraySel{nodep->fileline(), fromp, rhsp};
             UINFOTREE(9, newp, "", "SELBTq");
             nodep->replaceWith(newp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
-        } else if (const AstQueueDType* const adtypep = VN_CAST(ddtypep, QueueDType)) {
-            // SELBIT(array, index) -> CMETHODCALL(queue, "at", index)
-            AstCMethodHard* newp;
+        } else if (VN_IS(ddtypep, QueueDType)) {
+            // SELBIT(queue, index) -> QUEUESEL(queue, index)
+            AstQueueSel* newp;
             if (AstNodeExpr* const backnessp = selQueueBackness(rhsp)) {
-                const VCMethod method = nodep->access().isWriteOrRW()
-                                            ? VCMethod::DYN_AT_WRITE_APPEND_BACK
-                                            : VCMethod::ARRAY_AT_BACK;
-                newp = new AstCMethodHard{nodep->fileline(), fromp, method, backnessp};
+                newp = new AstQueueSel{nodep->fileline(), fromp, backnessp, true};
             } else {
-                const VCMethod method = nodep->access().isWriteOrRW()
-                                            ? VCMethod::DYN_AT_WRITE_APPEND
-                                            : VCMethod::ARRAY_AT;
-                newp = new AstCMethodHard{nodep->fileline(), fromp, method, rhsp};
+                newp = new AstQueueSel{nodep->fileline(), fromp, rhsp};
             }
-            newp->dtypeFrom(adtypep->subDTypep());  // Need to strip off queue reference
             UINFOTREE(9, newp, "", "SELBTq");
             nodep->replaceWith(newp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
@@ -341,7 +326,7 @@ class WidthSelVisitor final : public VNVisitor {
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
         } else {  // nullptr=bad extract, or unknown node type
             nodep->v3error("Illegal bit or array select; type already selected, or bad dimension: "
-                           << "data type is" << fromdata.m_errp->prettyDTypeNameQ());
+                           << "data type is " << fromdata.m_errp->prettyDTypeNameQ());
             // How to recover?  We'll strip a dimension.
             nodep->replaceWith(fromp);
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
@@ -362,7 +347,7 @@ class WidthSelVisitor final : public VNVisitor {
         const FromData fromdata = fromDataForArray(nodep, fromp);
         AstNodeDType* const ddtypep = fromdata.m_dtypep;
         const VNumRange fromRange = fromdata.m_fromRange;
-        if (VN_IS(ddtypep, QueueDType)) {
+        if (VN_IS(ddtypep, QueueDType) || VN_IS(ddtypep, DynArrayDType)) {
             AstNodeExpr* const qleftp = nodep->leftp()->unlinkFrBack();
             AstNodeExpr* const qrightp = nodep->rightp()->unlinkFrBack();
             AstNodeExpr* const qleftBacknessp = selQueueBackness(qleftp);
@@ -400,8 +385,8 @@ class WidthSelVisitor final : public VNVisitor {
                                "First value of [a:b] isn't a constant, maybe you want +: or -:");
         checkConstantOrReplace(nodep->rightp(),
                                "Second value of [a:b] isn't a constant, maybe you want +: or -:");
-        AstNodeExpr* const msbp = nodep->leftp()->unlinkFrBack();
-        AstNodeExpr* const lsbp = nodep->rightp()->unlinkFrBack();
+        AstNodeExpr* msbp = nodep->leftp()->unlinkFrBack();
+        AstNodeExpr* lsbp = nodep->rightp()->unlinkFrBack();
         int32_t msb = VN_AS(msbp, Const)->toSInt();
         int32_t lsb = VN_AS(lsbp, Const)->toSInt();
         const int32_t elem = (msb > lsb) ? (msb - lsb + 1) : (lsb - msb + 1);
@@ -438,6 +423,7 @@ class WidthSelVisitor final : public VNVisitor {
                         << "] Slice range has ascending bit ordering, perhaps you wanted [" << lsb
                         << ":" << msb << "]");
                 std::swap(msb, lsb);
+                std::swap(msbp, lsbp);  // Select starts at the new lsb
             }
             const int elwidth = adtypep->width() / fromRange.elements();
             AstSel* const newp
@@ -461,6 +447,7 @@ class WidthSelVisitor final : public VNVisitor {
                         << "] Slice range has ascending bit ordering, perhaps you wanted [" << lsb
                         << ":" << msb << "]");
                 std::swap(msb, lsb);
+                std::swap(msbp, lsbp);  // Select starts at the new lsb
             }
             AstSel* const newp = new AstSel{nodep->fileline(), fromp, newSubLsbOf(lsbp, fromRange),
                                             msb + 1 - lsb};
@@ -478,6 +465,7 @@ class WidthSelVisitor final : public VNVisitor {
                         << "] Slice range has ascending bit ordering, perhaps you wanted [" << lsb
                         << ":" << msb << "]");
                 std::swap(msb, lsb);
+                std::swap(msbp, lsbp);  // Select starts at the new lsb
             }
             AstSel* const newp = new AstSel{nodep->fileline(), fromp, newSubLsbOf(lsbp, fromRange),
                                             msb + 1 - lsb};
@@ -553,6 +541,11 @@ class WidthSelVisitor final : public VNVisitor {
                 VL_DO_DANGLING(pushDeletep(nodep), nodep);
             } else {
                 nodep->v3warn(E_UNSUPPORTED, "Unsupported: Slice of non-constant bounds");
+                // Recover with a slice of the right size so later passes see a valid type
+                AstSliceSel* const newp = new AstSliceSel{
+                    nodep->fileline(), fromp, VNumRange{width - 1, 0, fromRange.ascending()}};
+                nodep->replaceWith(newp);
+                VL_DO_DANGLING(pushDeletep(nodep), nodep);
             }
         } else if (VN_IS(ddtypep, BasicDType) || VN_IS(ddtypep, PackArrayDType)
                    || (VN_IS(ddtypep, NodeUOrStructDType)

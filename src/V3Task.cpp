@@ -29,8 +29,8 @@
 
 #include "V3Task.h"
 
+#include "V3Ast.h"
 #include "V3Const.h"
-#include "V3ConstPool.h"
 #include "V3Control.h"
 #include "V3EmitCBase.h"
 #include "V3Graph.h"
@@ -38,6 +38,7 @@
 #include "V3SharedTmps.h"
 #include "V3Stats.h"
 
+#include <string>
 #include <tuple>
 
 VL_DEFINE_DEBUG_FUNCTIONS;
@@ -119,6 +120,7 @@ class TaskStateVisitor final : public VNVisitor {
     VarToScopeMap m_varToScopeMap;  // Map for Var -> VarScope mappings
     FuncToClassMap m_funcToClassMap;  // Map for ctor func -> class
     AstNodeFTask* m_ctorp = nullptr;  // Class constructor
+    AstStmtExpr* m_superNewp = nullptr;  // super.new statement in the class constructor
     AstClass* m_classp = nullptr;  // Current class
     V3Graph m_callGraph;  // Task call graph
     TaskBaseVertex* m_curVxp;  // Current vertex we're adding to
@@ -333,10 +335,12 @@ private:
         // Move initial statements into the constructor
         VL_RESTORER_CLEAR(m_initialps);
         VL_RESTORER(m_ctorp);
+        VL_RESTORER(m_superNewp);
         VL_RESTORER(m_classp);
         m_ctorp = nullptr;
+        m_superNewp = nullptr;
         m_classp = nodep;
-        {  // Find m_initialps, m_ctor
+        {  // Find m_initialps, m_ctorp, m_superNewp
             iterateChildren(nodep);
         }
         UASSERT_OBJ(m_ctorp, nodep, "class constructor missing");  // LinkDot always makes it
@@ -350,7 +354,22 @@ private:
             VL_DO_DANGLING(pushDeletep(initialp->unlinkFrBack()), initialp);
         }
         m_initialps.clear();
-        m_ctorp->prependStmtsp(insertp);
+        // IEEE 1800-2023 8.7: initialize properties after super.new
+        AstNodeStmt* initp = nullptr;
+        if (!nodep->isInterfaceClass() && !m_ctorp->taskPublic()) {
+            const string stmt = VIdProtect::protect("_ctor_var_reset") + "(vlSymsp);";
+            initp = new AstCStmt{m_ctorp->fileline(), stmt, VCStmtType::CTOR_VAR_RESET_CALL};
+        }
+        initp = AstNode::addNextNull(initp, insertp);
+        if (m_superNewp) {
+            if (initp) m_superNewp->addNextHere(initp);
+        } else {
+            m_ctorp->prependStmtsp(initp);
+        }
+    }
+    void visit(AstStmtExpr* nodep) override {
+        if (VN_IS(nodep->exprp(), New)) m_superNewp = nodep;
+        iterateChildren(nodep);
     }
     void visit(AstInitialAutomatic* nodep) override {
         m_initialps.push_back(nodep);
@@ -506,34 +525,23 @@ class TaskVisitor final : public VNVisitor {
         m_scopep->addVarsp(newvscp);
         return newvscp;
     }
-    static AstVarScope* constPoolTable(AstVar* paramp) {
-        // Move array params in functions into constant pool, return the VarScope of the entry
-        AstVarRef* const refp = V3ConstPool::find(VN_AS(paramp->valuep(), ConsArray));
-        AstVarScope* const vscp = refp->varScopep();
-        VL_DO_DANGLING(refp->deleteTree(), refp);
-        return vscp;
-    }
     // Create variable for 'invarp' of the call 'refp', named after the called task and 'suffix'
     AstVarScope* createVarScope(const AstNodeFTaskRef* refp, AstVar* invarp,
                                 const std::string& suffix) {
-        if (invarp->isParam() && VN_IS(invarp->valuep(), ConsArray)) {
-            return constPoolTable(invarp);
-        } else {
-            // We could create under either the ref's scope or the ftask's scope.
-            // It shouldn't matter, as they are only local variables.
-            // We choose to do it under whichever called this function, which results
-            // in more cache locality.
-            // Share the variable with the other scopes of the module, so the same calls in
-            // instances use the same variables
-            V3SharedTmps& tmps = VN_IS(refp, FuncRef) ? m_funcTmps : m_taskTmps;
-            AstVarScope* const newvscp = tmps.make(invarp->fileline(), m_scopep, invarp->dtypep(),
-                                                   refp->taskp()->shortName() + suffix);
-            AstVar* const newvarp = newvscp->varp();
-            newvarp->funcLocal(false);
-            newvarp->propagateAttrFrom(invarp);
-            newvarp->isInternal(true);
-            return newvscp;
-        }
+        // We could create under either the ref's scope or the ftask's scope.
+        // It shouldn't matter, as they are only local variables.
+        // We choose to do it under whichever called this function, which results
+        // in more cache locality.
+        // Share the variable with the other scopes of the module, so the same calls in
+        // instances use the same variables
+        V3SharedTmps& tmps = VN_IS(refp, FuncRef) ? m_funcTmps : m_taskTmps;
+        AstVarScope* const newvscp = tmps.make(invarp->fileline(), m_scopep, invarp->dtypep(),
+                                               refp->taskp()->shortName() + suffix);
+        AstVar* const newvarp = newvscp->varp();
+        newvarp->funcLocal(false);
+        newvarp->propagateAttrFrom(invarp);
+        newvarp->isInternal(true);
+        return newvscp;
     }
 
     // Replace varrefs with new var pointer
@@ -614,6 +622,9 @@ class TaskVisitor final : public VNVisitor {
                 outPinp = orderp->fromp();
             }
             postRhsp = new AstCvtQueueToUnpack{pinp->fileline(), postRhsp, outPinp->dtypep()};
+        } else if (AstCvtQueueToUnpack* const cvtp = VN_CAST(outPinp, CvtQueueToUnpack)) {
+            outPinp = cvtp->fromp();
+            postRhsp = new AstCvtUnpackToQueue{pinp->fileline(), postRhsp, outPinp->dtypep()};
         }
         // Put output assignment AFTER function call
         AstNodeExpr* const outPinClonep
@@ -627,16 +638,6 @@ class TaskVisitor final : public VNVisitor {
         AstAssign* const assp = new AstAssign{pinp->fileline(), outPinClonep, postRhsp};
         assp->fileline()->modifyWarnOff(V3ErrorCode::BLKSEQ, true);  // Ok if in <= block
         return assp;
-    }
-
-    void changeAtWriteRecurse(AstNodeExpr* const exprp) {
-        // Change nested at methods to writable variant
-        if (AstCMethodHard* const cMethodp = VN_CAST(exprp, CMethodHard)) {
-            if (cMethodp->method() == VCMethod::ARRAY_AT) {
-                cMethodp->method(VCMethod::ARRAY_AT_WRITE);
-            }
-            changeAtWriteRecurse(cMethodp->fromp());
-        }
     }
 
     void connectPort(const AstNodeFTaskRef* refp, AstVar* portp, AstArg* argp, AstNode* beginp,
@@ -673,19 +674,9 @@ class TaskVisitor final : public VNVisitor {
                 VL_DO_DANGLING(argp->unlinkFrBack()->deleteTree(), argp);  // Args no longer needed
             }
             if (portp->isRef() || portp->isConstRef()) {
-                bool refArgOk = false;
-                if (VN_IS(pinp, VarRef) || VN_IS(pinp, MemberRef) || VN_IS(pinp, StructSel)
-                    || VN_IS(pinp, ArraySel)) {
-                    refArgOk = true;
-                } else if (AstCMethodHard* const cMethodp = VN_CAST(pinp, CMethodHard)) {
-                    if (VN_IS(cMethodp->fromp()->dtypep()->skipRefp(), QueueDType)) {
-                        refArgOk = cMethodp->method() == VCMethod::DYN_AT_WRITE_APPEND
-                                   || cMethodp->method() == VCMethod::DYN_AT_WRITE_APPEND_BACK;
-                    } else {
-                        changeAtWriteRecurse(cMethodp);
-                        refArgOk = cMethodp->method() == VCMethod::ARRAY_AT_WRITE;
-                    }
-                }
+                const bool refArgOk = VN_IS(pinp, VarRef) || VN_IS(pinp, MemberRef)
+                                      || VN_IS(pinp, StructSel) || VN_IS(pinp, ArraySel)
+                                      || VN_IS(pinp, DynArraySel) || VN_IS(pinp, QueueSel);
                 if (refArgOk) {
                     if (AstVarRef* const varrefp = VN_CAST(pinp, VarRef)) {
                         varrefp->access(VAccess::READWRITE);
@@ -1054,10 +1045,9 @@ class TaskVisitor final : public VNVisitor {
                                          arrayp->subDTypep(), toDpi));
             }
         } else if (dtypep->containsUnpackedStruct()) {
-            for (const AstMemberDType* const itemp : VN_AS(dtypep, StructDType)->memberspList()) {
+            for (AstMemberDType* const itemp : VN_AS(dtypep, StructDType)->memberspList()) {
                 AstStructSel* const selp
-                    = new AstStructSel{flp, internalp->cloneTree(false), itemp->name()};
-                selp->dtypeFrom(itemp->dtypep());
+                    = new AstStructSel{flp, internalp->cloneTree(false), itemp};
                 stmtsp = AstNode::addNext(stmtsp,
                                           createDpiCvt(selp, suffixed("." + itemp->prettyName()),
                                                        itemp->subDTypep(), toDpi));
@@ -1141,7 +1131,8 @@ class TaskVisitor final : public VNVisitor {
         const std::string cname = AstNode::prettyName(nodep->cname());
         checkLegalCIdentifier(nodep, cname);
         const char* const tmpSuffixp = V3Task::dpiTemporaryVarSuffix();
-        const std::string rtnType = rtnvarp ? rtnvarp->dpiArgType(true, true) : "";
+        const bool rtnAsArg = dpiRtnAsArg(rtnvarp);
+        const std::string rtnType = rtnvarp && !rtnAsArg ? rtnvarp->dpiArgType(true, true) : "";
         // The function we are building
         AstCFunc* const funcp = new AstCFunc{flp, cname, m_scopep, rtnType};
         funcp->dpiExportDispatcher(true);
@@ -1153,7 +1144,14 @@ class TaskVisitor final : public VNVisitor {
         funcp->cname(cname);
         // Add DPI Export to top, since it's a global function
         m_topScopep->scopep()->addBlocksp(funcp);
+        if (rtnAsArg) funcp->addArgsp(newDpiRtnArgp(rtnvarp));
         makePortList(nodep, funcp);
+
+        // Aborted imports must not re-enter SystemVerilog while unwinding.
+        const std::string abortedRtn
+            = rtnvarp && !rtnAsArg ? "std::decay_t<" + rtnType + ">{}" : "void()";
+        funcp->addStmtsp(new AstIf{flp, new AstCExpr{flp, "VerilatedDpi::exportAborted()", 1},
+                                   new AstCReturn{flp, new AstCExpr{flp, abortedRtn}}, nullptr});
 
         // Note this function may dispatch on a different class.
         // Thus we need to be careful not to assume a particular function layout.
@@ -1184,7 +1182,11 @@ class TaskVisitor final : public VNVisitor {
                   + ">(VerilatedScope::exportFind(__Vscopep, __Vfuncnum));");
 
         // Convert input/inout DPI arguments to Internal types, and construct the call
-        AstCStmt* const callp = new AstCStmt{flp};
+        AstCFuncHard* const callExportp = new AstCFuncHard{
+            nodep->fileline(), nodep->verilogTask() ? VCFunction::CALL_EXPORT_TASK
+                                                    : VCFunction::CALL_EXPORT_FUNCTION};
+        callExportp->dtypeSetVoid();
+        AstVarRef* argsp = nullptr;
         const auto addFuncArg = [&](AstVar* portp) -> AstVarScope* {
             // No createDpiTemp; we make a real internal variable instead
             AstVarScope* const vscp = createFuncVar(funcp, portp->name() + tmpSuffixp, portp);
@@ -1193,14 +1195,16 @@ class TaskVisitor final : public VNVisitor {
             portp->protect(false);
             // Add argument to call
             const VAccess access = portp->direction().pinAccess();
-            callp->add(", ");
-            callp->add(new AstVarRef{portp->fileline(), vscp, access});
+            argsp = AstNode::addNext(argsp, new AstVarRef{portp->fileline(), vscp, access});
             return vscp;
         };
-        // Call callback
-        callp->add("(*__Vcb)(");
+
+        callExportp->addPinsp(new AstCExpr{nodep->fileline(), "__Vcb"});
+
         // First argument is the Syms
-        callp->add("(" + EmitCUtil::symClassName() + "*)(__Vscopep->symsp())");
+        callExportp->addPinsp(new AstCExpr{nodep->fileline(), "(" + EmitCUtil::symClassName()
+                                                                  + "*)(__Vscopep->symsp())"});
+
         // Add function arguments
         AstNodeStmt* outCvtsp = nullptr;  // Conversions of output/inout arguments, after the call
         for (AstNode* const declp : nodep->declspList()) {
@@ -1229,14 +1233,14 @@ class TaskVisitor final : public VNVisitor {
         }
         // Return value argument goes last
         if (rtnvarp) addFuncArg(rtnvarp);
-        // Close statement
-        callp->add(");");
-        // Call the user function
-        funcp->addStmtsp(callp);
+        callExportp->addPinsp(argsp);
+        funcp->addStmtsp(callExportp->makeStmt());
         // Convert output/inout arguments back to internal type
         if (outCvtsp) funcp->addStmtsp(outCvtsp);
         // Convert return value
-        if (rtnvarp) {
+        if (rtnAsArg) {
+            funcp->addStmtsp(createAssignInternalToDpi(rtnvarp, true, tmpSuffixp, ""));
+        } else if (rtnvarp) {
             funcp->addStmtsp(createDpiTemp(rtnvarp, ""));
             funcp->addStmtsp(createAssignInternalToDpi(rtnvarp, false, tmpSuffixp, ""));
             const std::string index = rtnvarp->dtypep()->isDpiPrimitive() ? "" : "[0]";
@@ -1250,9 +1254,9 @@ class TaskVisitor final : public VNVisitor {
         const string name = AstNode::prettyName(nodep->cname());
         checkLegalCIdentifier(nodep, name);
         // Tasks (but not void functions) return a boolean 'int' indicating disabled
-        const string rtnType = rtnvarp            ? rtnvarp->dpiArgType(true, true)
-                               : nodep->dpiTask() ? "int"
-                                                  : "";
+        const string rtnType = rtnvarp && !dpiRtnAsArg(rtnvarp) ? rtnvarp->dpiArgType(true, true)
+                               : nodep->dpiTask()               ? "int"
+                                                                : "";
         AstCFunc* const funcp = new AstCFunc{nodep->fileline(), name, m_scopep, rtnType};
         funcp->dpiContext(nodep->dpiContext());
         funcp->dpiImportPrototype(true);
@@ -1269,6 +1273,7 @@ class TaskVisitor final : public VNVisitor {
         // Add DPI Import to top, since it's a global function
         m_topScopep->scopep()->addBlocksp(funcp);
         funcp->dpiCDecl(nodep->dpiCDecl());
+        if (dpiRtnAsArg(rtnvarp)) funcp->addArgsp(newDpiRtnArgp(rtnvarp));
         makePortList(nodep, funcp);
         return funcp;
     }
@@ -1325,6 +1330,19 @@ class TaskVisitor final : public VNVisitor {
                 }
             }
         }
+    }
+
+    // Whether DPI function result 'rtnvarp' is of a type IEEE 1800-2023 35.5.5 does not allow,
+    // so the C function returns void and takes the result as its first, output argument
+    static bool dpiRtnAsArg(AstVar* rtnvarp) {
+        if (!rtnvarp || rtnvarp->dtypep()->isDpiPrimitive()) return false;
+        return (rtnvarp->dtypep()->isDpiBitVec() && rtnvarp->width() > 32)
+               || rtnvarp->dtypep()->isDpiLogicVec();
+    }
+    static AstVar* newDpiRtnArgp(AstVar* rtnvarp) {
+        AstVar* const argp = rtnvarp->cloneTree(false);
+        argp->funcReturn(false);
+        return argp;
     }
 
     // Check DPI can pass the types of the arguments of 'nodep', else report. Those of an open
@@ -1435,6 +1453,18 @@ class TaskVisitor final : public VNVisitor {
         return allOk;
     }
 
+    static void addDpiFunctionLocation(AstCFuncHard* funcp) {
+        FileLine* const flp = funcp->fileline();
+        const bool protectIds = v3Global.opt.protectIds();
+        AstCExpr* const filenamep = new AstCExpr{flp, protectIds ? "VL_UNKNOWN_FILENAME"
+                                                                 : '"' + flp->filenameEsc() + '"'};
+        filenamep->dtypeSetString();
+        funcp->addPinsp(filenamep);
+        AstConst* const linenop
+            = new AstConst{flp, protectIds ? 0 : static_cast<uint32_t>(flp->lineno())};
+        funcp->addPinsp(linenop);
+    }
+
     void bodyDpiImportFunc(AstNodeFTask* nodep, AstVarScope* rtnvscp, AstCFunc* cfuncp,
                            AstCFunc* dpiFuncp) {
         const char* const tmpSuffixp = V3Task::dpiTemporaryVarSuffix();
@@ -1526,30 +1556,45 @@ class TaskVisitor final : public VNVisitor {
             }
         }
 
+        // A result of a type DPI does not allow is passed as the first argument
+        const bool rtnAsArg = rtnvscp && dpiRtnAsArg(rtnvscp->varp());
+        if (rtnAsArg) {
+            cfuncp->addStmtsp(createDpiTemp(rtnvscp->varp(), tmpSuffixp));
+            args = rtnvscp->varp()->name() + tmpSuffixp + (args.empty() ? "" : ", ") + args;
+        }
+
         // Store context, if needed
         if (nodep->dpiContext()) {
             const string stmt = "Verilated::dpiContext(__Vscopep, __Vfilenamep, __Vlineno);";
             cfuncp->addStmtsp(new AstCStmt{nodep->fileline(), stmt});
         }
 
-        {  // Call the imported function
-            AstCCall* const callp = new AstCCall{nodep->fileline(), dpiFuncp};
-            callp->dtypeSetVoid();
-            callp->argTypes(args);
-            if (rtnvscp) {
-                // If it has a return value, capture it
-                cfuncp->addStmtsp(createDpiTemp(rtnvscp->varp(), tmpSuffixp));
-                const std::string sel = rtnvscp->varp()->dtypep()->isDpiPrimitive() ? "" : "[0]";
-                AstCStmt* const cstmtp = new AstCStmt{nodep->fileline()};
-                cstmtp->add(rtnvscp->varp()->name() + tmpSuffixp + sel);  // LHS
-                cstmtp->add(" = ");
-                cstmtp->add(callp);  // RHS
-                cstmtp->add(";");
-                cfuncp->addStmtsp(cstmtp);
-            } else {
-                // Othervise just call it
-                cfuncp->addStmtsp(callp->makeStmt());
-            }
+        AstCFuncHard* const callImportp = new AstCFuncHard{
+            nodep->fileline(), nodep->verilogTask() ? VCFunction::CALL_IMPORT_TASK
+                                                    : VCFunction::CALL_IMPORT_FUNCTION};
+        callImportp->dtypeSetVoid();
+        // Add arguments
+        // V3Timing supplies the caller's process after process requirements have been resolved.
+        callImportp->addPinsp(new AstCExpr{nodep->fileline(), "nullptr"});
+        if (!nodep->verilogTask()) addDpiFunctionLocation(callImportp);
+        // Pass name of the DPI imported function to call
+        callImportp->addPinsp(new AstAddrOfCFunc{nodep->fileline(), dpiFuncp});
+        if (!args.empty()) callImportp->addPinsp(new AstCExpr{nodep->fileline(), args});
+
+        if (rtnvscp && !rtnAsArg) {
+            UASSERT_OBJ(nodep->verilogFunction(), nodep,
+                        "Only functions should have return values");
+            // If it has a return value, capture it
+            cfuncp->addStmtsp(createDpiTemp(rtnvscp->varp(), tmpSuffixp));
+            const std::string sel = rtnvscp->varp()->dtypep()->isDpiPrimitive() ? "" : "[0]";
+            AstCStmt* const funcAssignp = new AstCStmt{nodep->fileline()};
+            funcAssignp->add(rtnvscp->varp()->name() + tmpSuffixp + sel);  // LHS
+            funcAssignp->add(" = ");
+            funcAssignp->add(callImportp);  // RHS
+            funcAssignp->add(";");
+            cfuncp->addStmtsp(funcAssignp);
+        } else {
+            cfuncp->addStmtsp(callImportp->makeStmt());
         }
         if (copyBacksp) cfuncp->addStmtsp(copyBacksp);
 
@@ -1603,17 +1648,15 @@ class TaskVisitor final : public VNVisitor {
                     VL_DO_DANGLING(pushDeletep(nodep), nodep);
                     return nullptr;
                 }
-                if (!portp->dtypep()->isDpiPrimitive()) {
-                    if (portp->dtypep()->isDpiBitVec() && portp->width() > 32) {
-                        portp->v3error("DPI function may not return a > 32 bits wide type "
-                                       "other than basic types.\n"
-                                       + portp->warnMore()
-                                       + "... Suggest make it an output argument instead?");
-                    }
-                    if (portp->dtypep()->isDpiLogicVec()) {
-                        portp->v3error("DPI function may not return a 4-state type "
-                                       "other than a single 'logic' (IEEE 1800-2023 35.5.5)");
-                    }
+                if (dpiRtnAsArg(portp)) {
+                    portp->v3warn(
+                        NONSTD,
+                        "DPI function returning type "
+                            << portp->dtypep()->prettyDTypeNameQ(true)
+                            << " of > 32 bits or 4-state non-standard (IEEE 1800-2023 35.5.5)\n"
+                            << portp->warnMore()
+                            << "... The C function returns void and takes the"
+                               " result as its first, output argument");
                 }
             } else if (nodep->taskPublic()) {
                 if (portp->isWide()) {
@@ -1708,20 +1751,6 @@ class TaskVisitor final : public VNVisitor {
               && ((!nodep->dpiImport() && !nodep->taskPublic()) || v3Global.opt.profExec());
         if (needSyms) cfuncp->argTypes(EmitCUtil::symClassVar());
 
-        if (!nodep->dpiImport() && !nodep->taskPublic()) {
-            // Need symbol table
-            if (cfuncp->isConstructor()) {
-                bool isInterfaceClass = false;
-                if (const AstClass* const classp = VN_CAST(m_modp, Class)) {
-                    isInterfaceClass = classp->isInterfaceClass();
-                }
-                if (!isInterfaceClass) {
-                    const string stmt = VIdProtect::protect("_ctor_var_reset") + "(vlSymsp);";
-                    cfuncp->addStmtsp(
-                        new AstCStmt{nodep->fileline(), stmt, VCStmtType::CTOR_VAR_RESET_CALL});
-                }
-            }
-        }
         if (nodep->dpiContext()) {
             // First three args go to dpiContext call
             createInputVar(cfuncp, "__Vscopep", VBasicDTypeKwd::SCOPEPTR);
@@ -1740,32 +1769,24 @@ class TaskVisitor final : public VNVisitor {
         // Move arguments and local variables to function
         for (AstNode* const declp : nodep->declspList()) {
             if (AstVar* const portp = VN_CAST(declp, Var)) {
-                if (portp->isParam() && VN_IS(portp->valuep(), ConsArray)) {
-                    // Move array parameters in functions into constant pool
-                    portp->unlinkFrBack();
-                    pushDeletep(portp);
-                    portp->user2p(constPoolTable(portp));
-                } else {
-                    unlinkAndClone(nodep, portp, false);
-                    portp->funcLocal(true);
-                    if (portp->isIO()) {
-                        if (portp->valuep()) pushDeletep(portp->valuep()->unlinkFrBack());
-                        cfuncp->addArgsp(portp);
-                        // Pass inputs to DPI import wrappers by reference, unless fits in register
-                        if (cfuncp->dpiImportWrapper() && portp->isReadOnly()) {
-                            AstNodeDType* const dtypep = portp->dtypep()->skipRefp();
-                            if (dtypep->isCompound() || dtypep->isWide()) {
-                                portp->direction(VDirection::CONSTREF);
-                            }
+                unlinkAndClone(nodep, portp, false);
+                portp->funcLocal(true);
+                if (portp->isIO()) {
+                    if (portp->valuep()) pushDeletep(portp->valuep()->unlinkFrBack());
+                    cfuncp->addArgsp(portp);
+                    // Pass inputs to DPI import wrappers by reference, unless fits in register
+                    if (cfuncp->dpiImportWrapper() && portp->isReadOnly()) {
+                        AstNodeDType* const dtypep = portp->dtypep()->skipRefp();
+                        if (dtypep->isCompound() || dtypep->isWide()) {
+                            portp->direction(VDirection::CONSTREF);
                         }
-                    } else {
-                        cfuncp->addVarsp(portp);
                     }
-                    AstVarScope* const newvscp
-                        = new AstVarScope{portp->fileline(), m_scopep, portp};
-                    m_scopep->addVarsp(newvscp);
-                    portp->user2p(newvscp);
+                } else {
+                    cfuncp->addVarsp(portp);
                 }
+                AstVarScope* const newvscp = new AstVarScope{portp->fileline(), m_scopep, portp};
+                m_scopep->addVarsp(newvscp);
+                portp->user2p(newvscp);
             }
         }
 
@@ -1841,34 +1862,25 @@ class TaskVisitor final : public VNVisitor {
         // Mark the fact that this function allocates std::process
         if (nodep->needsVlProcess()) cfuncp->setNeedsVlProcess();
 
+        // Mark the fact that this function is std::process::kill()
+        if (nodep->isProcessKill()) cfuncp->isProcessKill(true);
+
         // Delete rest of cloned task and return new func
         VL_DO_DANGLING(pushDeletep(nodep), nodep);
         UINFOTREE(9, cfuncp, "", "userFunc");
         return cfuncp;
     }
 
-    // A new class 'name', as V3Class makes them. Returns its constructor, under the scope of the
-    // class.
+    // A new class 'name'. Returns its constructor, under the scope of the class.
     AstCFunc* newDispatcherClass(FileLine* flp, const std::string& name) {
         AstNetlist* const netlistp = v3Global.rootp();
         AstScope* const topScopep = m_topScopep->scopep();
-        const std::string libname = netlistp->topModulep()->libname();
-        AstClass* const clsp = new AstClass{flp, name, libname};
-        AstClassPackage* const pkgp = new AstClassPackage{flp, name + "__Vclpkg", libname};
-        clsp->classOrPackagep(pkgp);
+        AstClass* const clsp = new AstClass{flp, name, netlistp->topModulep()->libname()};
         clsp->timeunit(netlistp->topModulep()->timeunit());
-        pkgp->classp(clsp);
-        pkgp->timeunit(clsp->timeunit());
         netlistp->addModulesp(clsp);
-        netlistp->addModulesp(pkgp);
-        AstCell* const cellp
-            = new AstCell{flp, flp, pkgp->name(), pkgp->name(), nullptr, nullptr, nullptr};
-        cellp->modp(pkgp);
-        netlistp->topModulep()->addStmtsp(cellp);
         const std::string scopeName = topScopep->name() + "." + name;
-        AstScope* const scopep = new AstScope{flp, clsp, scopeName, topScopep, cellp};
+        AstScope* const scopep = new AstScope{flp, clsp, scopeName, topScopep, nullptr};
         clsp->addMembersp(scopep);
-        pkgp->addStmtsp(new AstScope{flp, pkgp, scopeName, topScopep, cellp});
         AstCFunc* const newp = new AstCFunc{flp, "new", scopep, ""};
         newp->isConstructor(true);
         newp->isStatic(false);
@@ -2370,7 +2382,7 @@ static V3TaskConnects connectArgs(T_Ref* nodep, const AstNode* calleep, AstNode*
     // Find ports
     int tpinnum = 0;
     AstVar* sformatp = nullptr;
-    for (AstNode* declp = taskDeclsp; declp; declp = declp->nextp()) {
+    for (AstNode* const declp : VNList<AstNode>{taskDeclsp}) {
         if (AstVar* const portp = VN_CAST(declp, Var)) {
             if (portp->isIO() && !portp->isFuncReturn()) {
                 tconnects.emplace_back(portp, static_cast<AstArg*>(nullptr));
@@ -2410,7 +2422,7 @@ static V3TaskConnects connectArgs(T_Ref* nodep, const AstNode* calleep, AstNode*
                 if (tconnects[it->second].second && makeChanges) {
                     argp->v3error("Duplicate argument " << argp->prettyNameQ()
                                                         << " in function call to "
-                                                        << calleep->prettyTypeName());
+                                                        << calleep->prettyTypeNameQ());
                     tconnects[it->second].second->unlinkFrBack()->deleteTree();
                 }
                 tconnects[it->second].second = argp;
@@ -2452,7 +2464,7 @@ static V3TaskConnects connectArgs(T_Ref* nodep, const AstNode* calleep, AstNode*
             if (!portp->valuep()) {
                 nodep->v3error("Missing argument on non-defaulted argument "
                                << portp->prettyNameQ() << " in function call to "
-                               << calleep->prettyTypeName());
+                               << calleep->prettyTypeNameQ());
                 newvaluep = new AstConst{nodep->fileline(), AstConst::Unsized32{}, 0};
             } else if (AstFuncRef* const funcRefp = VN_CAST(portp->valuep(), FuncRef)) {
                 const AstNodeFTask* const funcp = funcRefp->taskp();
@@ -2480,7 +2492,7 @@ static V3TaskConnects connectArgs(T_Ref* nodep, const AstNode* calleep, AstNode*
                             E_UNSUPPORTED,
                             "Unsupported: Non-constant default value in missing argument "
                                 << portp->prettyNameQ() << " in function call to "
-                                << calleep->prettyTypeName());
+                                << calleep->prettyTypeNameQ());
                         newvaluep = new AstConst{nodep->fileline(), AstConst::Unsized32{}, 0};
                     }
                 }
@@ -2612,7 +2624,7 @@ AstNodeFTask* V3Task::taskConnectWrapNew(AstNodeFTask* taskp, const string& newn
         newCallInsertp = new AstStmtExpr{taskp->fileline(), newCallp};
     } else {
         taskp->v3fatalSrc("Unsupported: Non-constant default value in missing argument in a "
-                          << taskp->prettyTypeName());
+                          << taskp->prettyTypeNameQ());
     }
     newTaskp->propagateAttrFrom(taskp);
     taskp->addNextHere(newTaskp);

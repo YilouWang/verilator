@@ -153,6 +153,7 @@ class AstNodeFTask VL_NOT_FINAL : public AstNode {
     bool m_virtual : 1;  // Virtual method in class
     bool m_needsVlProcess : 1;  // Needs access to VlProcess of the caller
     bool m_isCovergroupSample : 1;  // Covergroup sample() method
+    bool m_isProcessKill : 1;  // std::process::kill() method
     VBaseOverride m_baseOverride;  // BaseOverride (inital/final/extends)
     VLifetime m_lifetime;  // Default lifetime of local vars
     VIsCached m_purity;  // Pure state
@@ -186,7 +187,8 @@ protected:
         , m_verilogTask{false}
         , m_virtual{false}
         , m_needsVlProcess{false}
-        , m_isCovergroupSample{false} {
+        , m_isCovergroupSample{false}
+        , m_isProcessKill{false} {
         cname(name);  // Might be overridden by dpi import/export
     }
     void fvarp(AstVar* varp) { m_fvarp = varp; }
@@ -266,6 +268,8 @@ public:
     void setNeedsVlProcess() { m_needsVlProcess = true; }
     bool isCovergroupSample() const { return m_isCovergroupSample; }
     void isCovergroupSample(bool flag) { m_isCovergroupSample = flag; }
+    bool isProcessKill() const { return m_isProcessKill; }
+    void isProcessKill(bool flag) { m_isProcessKill = flag; }
     void baseOverride(const VBaseOverride& flag) { m_baseOverride = flag; }
     VBaseOverride baseOverride() const { return m_baseOverride; }
     void lifetime(const VLifetime& flag) { m_lifetime = flag; }
@@ -336,7 +340,7 @@ class AstNodeModule VL_NOT_FINAL : public AstNode {
     // excluding $unit package stuff
     // @astgen op1 := stmtsp : List[AstNode]
     // @astgen op2 := scSectionsp : List[AstSystemCSection]
-    // op3: Reserved, do not use (including in subclasses)
+    // @astgen op3 := rtmdp : Optional[AstRtmdHier]  // Its RTMD, until V3Scope
     string m_name;  // Name of the module
     const string m_origName;  // Name of the module, ignoring name() changes, for dot lookup
     // dist-ast-dump-suppress  // For some user errors messages only, visible where used
@@ -355,6 +359,7 @@ class AstNodeModule VL_NOT_FINAL : public AstNode {
     bool m_ctorVarReset : 1;  // Ctor needs to call ctor_var_reset
     bool m_dead : 1;  // LinkDot believes is dead; will remove in Dead visitors
     bool m_hasGParam : 1;  // Has global parameter (for link)
+    bool m_hasUpwardRef : 1;  // Contains a reference resolved above it (for V3Param)
     bool m_hasParameterList : 1;  // Has #() for parameter declaration
     bool m_hierBlock : 1;  // Hierarchical Block marked by HIER_BLOCK pragma
     bool m_hierParams : 1;  // Block containing params for parameterized hier blocks
@@ -377,6 +382,7 @@ protected:
         , m_ctorVarReset{false}
         , m_dead{false}
         , m_hasGParam{false}
+        , m_hasUpwardRef{false}
         , m_hasParameterList{false}
         , m_hierBlock{false}
         , m_hierParams{false}
@@ -424,6 +430,8 @@ public:
     void dead(bool flag) { m_dead = flag; }
     bool hasGParam() const { return m_hasGParam; }
     void hasGParam(bool flag) { m_hasGParam = flag; }
+    bool hasUpwardRef() const { return m_hasUpwardRef; }
+    void hasUpwardRef(bool flag) { m_hasUpwardRef = flag; }
     bool hasParameterList() const { return m_hasParameterList; }
     void hasParameterList(bool flag) { m_hasParameterList = flag; }
     bool hierBlock() const { return m_hierBlock; }
@@ -590,7 +598,6 @@ class AstCFunc final : public AstNode {
     string m_dpiCDecl;  // Custom DPI-C function declaration
     VBoolOrUnknown m_isConst;  // Function is declared const (*this not changed)
     bool m_isStatic : 1;  // Function is static (no need for a 'this' pointer)
-    bool m_isTrace : 1;  // Function is related to tracing
     bool m_dontCombine : 1;  // V3Combine shouldn't compare this func tree, it's special
     bool m_declPrivate : 1;  // Declare it private
     bool m_keepIfEmpty : 1;  // Keep declaration and definition separate, even if empty
@@ -617,6 +624,7 @@ class AstCFunc final : public AstNode {
     bool m_noLife : 1;  // Disable V3Life on this function - has multiple calls, and reads Syms
                         // state
     bool m_isCovergroupSample : 1;  // Automatic covergroup sample() function
+    bool m_isProcessKill : 1;  // std::process::kill() method
     bool m_voidSelf : 1;  // Loose method taking its 'self' pointer as 'void* vlVoidSelf'
     int m_cost;  // Function call cost
 public:
@@ -627,7 +635,6 @@ public:
         m_name = name;
         m_rtnType = rtnType;
         m_isStatic = false;
-        m_isTrace = false;
         m_dontCombine = false;
         m_declPrivate = false;
         m_keepIfEmpty = false;
@@ -650,6 +657,7 @@ public:
         m_unlikely = false;
         m_noLife = false;
         m_isCovergroupSample = false;
+        m_isProcessKill = false;
         m_voidSelf = false;
         m_cost = v3Global.opt.instrCountDpi();  // As proxy for unknown general DPI cost
     }
@@ -660,9 +668,8 @@ public:
     void dumpJson(std::ostream& str = std::cout) const override;
     bool sameNode(const AstNode* samep) const override {
         const AstCFunc* const asamep = VN_DBG_AS(samep, CFunc);
-        return ((isTrace() == asamep->isTrace()) && (rtnTypeVoid() == asamep->rtnTypeVoid())
-                && (argTypes() == asamep->argTypes()) && isLoose() == asamep->isLoose()
-                && voidSelf() == asamep->voidSelf()
+        return ((rtnTypeVoid() == asamep->rtnTypeVoid()) && (argTypes() == asamep->argTypes())
+                && isLoose() == asamep->isLoose() && voidSelf() == asamep->voidSelf()
                 && (!(dpiImportPrototype() || dpiExportImpl()) || name() == asamep->name()));
     }
     //
@@ -673,15 +680,13 @@ public:
     void isConst(VBoolOrUnknown flag) { m_isConst = flag; }
     bool isStatic() const { return m_isStatic; }
     void isStatic(bool flag) { m_isStatic = flag; }
-    bool isTrace() const VL_MT_SAFE { return m_isTrace; }
-    void isTrace(bool flag) { m_isTrace = flag; }
     void cname(const string& name) { m_cname = name; }
     string cname() const { return m_cname; }
     AstScope* scopep() const { return m_scopep; }
     void scopep(AstScope* nodep) { m_scopep = nodep; }
     string rtnTypeVoid() const { return ((m_rtnType == "") ? "void" : m_rtnType); }
     void rtnType(const string& rtnType) { m_rtnType = rtnType; }
-    bool dontCombine() const { return m_dontCombine || isTrace() || entryPoint(); }
+    bool dontCombine() const { return m_dontCombine || entryPoint(); }
     void dontCombine(bool flag) { m_dontCombine = flag; }
     bool declPrivate() const { return m_declPrivate; }
     void declPrivate(bool flag) { m_declPrivate = flag; }
@@ -737,6 +742,8 @@ public:
     bool voidSelf() const { return m_voidSelf; }
     void voidSelf(bool flag) { m_voidSelf = flag; }
     void cost(int cost) { m_cost = cost; }
+    bool isProcessKill() const { return m_isProcessKill; }
+    void isProcessKill(bool flag) { m_isProcessKill = flag; }
     // Special methods
     bool emptyBody() const {
         return !keepIfEmpty() && !argsp() && !varsp() && !stmtsp() && !scopeNamep() && !isVirtual()
@@ -768,7 +775,7 @@ class AstCell final : public AstNode {
     // From V3Param to V3Width: ranges of the arrayed cell this element cell was expanded from
     // After V3Width: nullptr
     // @astgen op3 := rangep : List[AstRange]
-    // @astgen op4 := intfRefsp : List[AstIntfRef] // List of interface references, for tracing/VPI
+    // @astgen op4 := intfRefsp : List[AstIntfRef] // List of interface references, for VPI
     //
     // @astgen ptr := m_modp : Optional[AstNodeModule]  // [AfterLink] Pointer to module instanced
     FileLine* m_modNameFileline;  // Where module the cell instances token was
@@ -776,6 +783,7 @@ class AstCell final : public AstNode {
     string m_origName;  // Original name before dot addition
     string m_modName;  // Module the cell instances
     int m_arrayIdx = -1;  // Row-major position in instance array, from the left (V3Param-V3Width)
+    bool m_fromBind : 1;  // Inserted into its module by a bind directive (IEEE 1800-2023 23.11)
     bool m_hasIfaceVar : 1;  // True if a Var has been created for this cell
     bool m_recursive : 1;  // Self-recursive module
     bool m_trace : 1;  // Trace this cell
@@ -787,6 +795,7 @@ public:
         , m_name{instName}
         , m_origName{instName}
         , m_modName{modName}
+        , m_fromBind{false}
         , m_hasIfaceVar{false}
         , m_recursive{false}
         , m_trace{true} {
@@ -812,6 +821,8 @@ public:
     void modp(AstNodeModule* nodep) { m_modp = nodep; }
     int arrayIdx() const { return m_arrayIdx; }
     void arrayIdx(int idx) { m_arrayIdx = idx; }
+    bool fromBind() const { return m_fromBind; }
+    void fromBind(bool flag) { m_fromBind = flag; }
     bool hasIfaceVar() const { return m_hasIfaceVar; }
     void hasIfaceVar(bool flag) { m_hasIfaceVar = flag; }
     void trace(bool flag) { m_trace = flag; }
@@ -1091,6 +1102,7 @@ class AstCoverBin final : public AstNode {
     const VCoverBinsType m_binsType;  // Bin type (eg AUTO, IGNORE, ILLEGAL)
     bool m_isArray = false;  // Bin is an array: of a bin per value or transition, or of
                              // arraySizep() bins
+    bool m_isDefault = false;  // Bin is declared '= default', so holds the values of no other bins
     bool m_isWildcard = false;  // Bin uses wildcard matching (independent of ignore/illegal)
     bool m_isSetExpr = false;  // Ranges contain one set_covergroup_expression, not a braced list
 
@@ -1117,10 +1129,15 @@ public:
         this->arraySizep(arraySizep);
     }
     // Constructor for default bins (catch-all)
-    AstCoverBin(FileLine* fl, const string& name, VCoverBinsType type)
+    AstCoverBin(FileLine* fl, const string& name, VCoverBinsType type, bool isArray,
+                AstNodeExpr* iffp)
         : ASTGEN_SUPER_CoverBin(fl)
         , m_name{name}
-        , m_binsType{type} {}
+        , m_binsType{type}
+        , m_isArray{isArray}
+        , m_isDefault{true} {
+        this->iffp(iffp);
+    }
     // Constructor for transition bins
     AstCoverBin(FileLine* fl, const string& name, AstCoverTransSet* transp,
                 VCoverBinsType type = VCoverBinsType::BINS_TRANSITION, bool isArrayBin = false)
@@ -1136,11 +1153,18 @@ public:
     void dumpJson(std::ostream& str) const override;
     string name() const override VL_MT_STABLE { return m_name; }
     VCoverBinsType binsType() const { return m_binsType; }
+    bool isDefault() const { return m_isDefault; }
     bool isWildcard() const { return m_isWildcard; }
     bool isArray() const { return m_isArray; }
     void isArray(bool flag) { m_isArray = flag; }
     bool isSetExpr() const { return m_isSetExpr; }
     void isSetExpr(bool flag) { m_isSetExpr = flag; }
+    bool sameNode(const AstNode* samep) const override {  // LCOV_EXCL_START
+        const AstCoverBin* const asamep = VN_DBG_AS(samep, CoverBin);
+        return m_name == asamep->m_name && m_binsType.m_e == asamep->m_binsType.m_e
+               && m_isArray == asamep->m_isArray && m_isDefault == asamep->m_isDefault
+               && m_isWildcard == asamep->m_isWildcard && m_isSetExpr == asamep->m_isSetExpr;
+    }  // LCOV_EXCL_STOP
 };
 class AstCoverBinsof final : public AstNode {
     // A binsof selection of a coverpoint or one of its named bins
@@ -1363,8 +1387,8 @@ class AstDefParam final : public AstNode {
     // A defparam assignment
     // Parents: MODULE
     // @astgen op1 := rhsp : AstNodeExpr
-    // @astgen op2 := pathp : AstNodeExpr
-    // @astgen op3 := targetp : AstNodeExpr
+    // @astgen op2 := pathp : Optional[AstNodeExpr] // Null after V3LinkDot
+    // @astgen op3 := targetp : AstNodeExpr // After V3LinkDot, AstVarXRef from this scope
 public:
     AstDefParam(FileLine* fl, AstNodeExpr* pathp, AstNodeExpr* targetp, AstNodeExpr* rhsp)
         : ASTGEN_SUPER_DefParam(fl) {
@@ -1613,6 +1637,7 @@ class AstNetlist final : public AstNode {
     // @astgen ptr := m_stdPackageProcessp : Optional[AstClass]  // SystemVerilog std process class
     // @astgen ptr := m_dpiExportTriggerp : Optional[AstVarScope]  // DPI export trigger variable
     // @astgen ptr := m_delaySchedulerp : Optional[AstVar]  // Delay scheduler variable
+    // @astgen ptr := m_activityp : Optional[AstVar]  // Trace activity flags
     // @astgen ptr := m_nbaQueuep : Optional[AstVarScope]  // Global queue of NBAs (V3Delayed)
     // @astgen ptr := m_topScopep : Optional[AstTopScope]  // Singleton AstTopScope
     // @astgen ptr := m_stlFirstIterationp: Optional[AstVarScope]  // Settle first iteration flag
@@ -1621,7 +1646,6 @@ class AstNetlist final : public AstNode {
     std::string m_resolvedTopModuleName;  // Selected design top before wrapping under $root
     std::vector<std::string> m_l2Names;  // Pretty names of top module instances (l2 names)
     bool m_timescaleSpecified = false;  // Input HDL specified timescale
-    uint32_t m_nTraceCodes = 0;  // Number of trace codes used by design
     // V3Param-deferred params awaiting V3LinkDot::linkDotParamed scope-resolution.
     std::set<AstVar*> m_deferredParamVarps;
     // Sparse metadata for constants produced from named parameters/localparams. Keep this off
@@ -1634,6 +1658,8 @@ class AstNetlist final : public AstNode {
     std::array<AstCFunc*, VEval::_ENUM_END> m_evalFuncps{};
     // The trigger dump function of each region if exists, otherwise nullptr
     std::array<AstCFunc*, VEval::_ENUM_END> m_dumpTriggersFuncps{};
+    // Activity flag sets of the design, built by V3Trace for the RTMD.
+    std::vector<std::vector<uint32_t>> m_actSets;
 
 public:
     AstNetlist();
@@ -1669,6 +1695,8 @@ public:
     void dpiExportTriggerp(AstVarScope* varScopep) { m_dpiExportTriggerp = varScopep; }
     AstVar* delaySchedulerp() const { return m_delaySchedulerp; }
     void delaySchedulerp(AstVar* const varScopep) { m_delaySchedulerp = varScopep; }
+    AstVar* activityp() const { return m_activityp; }
+    void activityp(AstVar* const varp) { m_activityp = varp; }
     AstVarScope* nbaQueuep() const { return m_nbaQueuep; }
     void nbaQueuep(AstVarScope* varScopep) { m_nbaQueuep = varScopep; }
     void stdPackagep(AstPackage* const packagep) { m_stdPackagep = packagep; }
@@ -1676,6 +1704,12 @@ public:
     void stdPackageProcessp(AstClass* const classp) { m_stdPackageProcessp = classp; }
     AstClass* stdPackageProcessp() const { return m_stdPackageProcessp; }
     AstFuncRef* stdPackageProcessSelfp(FileLine*) const;
+    const std::vector<std::vector<uint32_t>>& actSets() const { return m_actSets; }
+    // Add an activity set, and return its index
+    uint32_t addActSet(std::vector<uint32_t>&& flags) {
+        m_actSets.emplace_back(std::move(flags));
+        return static_cast<uint32_t>(m_actSets.size() - 1);
+    }
     AstTopScope* topScopep() const { return m_topScopep; }
     void createTopScope(AstScope* scopep);
     VTimescale timeunit() const { return m_timeunit; }
@@ -1692,8 +1726,6 @@ public:
     void resolvedTopModuleName(const std::string& value) { m_resolvedTopModuleName = value; }
     const std::vector<std::string>& l2Names() const { return m_l2Names; }
     void addL2Name(const std::string& name) { m_l2Names.push_back(name); }
-    uint32_t nTraceCodes() const { return m_nTraceCodes; }
-    void nTraceCodes(uint32_t value) { m_nTraceCodes = value; }
     AstVarScope* stlFirstIterationp();
     void clearStlFirstIterationp() { m_stlFirstIterationp = nullptr; }
 
@@ -1847,18 +1879,19 @@ class AstPropSpec final : public AstNode {
     // A clocked property
     // Parents:  ASSERT|COVER (property)
     // Children: SENITEM, Properties
-    // @astgen op1 := sensesp : Optional[AstSenItem]
+    // @astgen op1 := sensesp : List[AstSenItem]
     // @astgen op2 := disablep : Optional[AstNodeExpr]
     // @astgen op3 := propp : AstNodeExpr
     // @astgen op4 := matchCountp : Optional[AstNodeExpr] // Cover sequence matches this tick
     VPropStrength m_propStrength = VPropStrength::DEFAULT;
+    bool m_fromInstanceChain = false;  // Body of a property instance whose body is an instance
 
 public:
     AstPropSpec(FileLine* fl, AstSenItem* sensesp, AstNodeExpr* disablep, AstNodeExpr* propp,
                 VPropStrength propStrength = VPropStrength::DEFAULT)
         : ASTGEN_SUPER_PropSpec(fl)
         , m_propStrength{propStrength} {
-        this->sensesp(sensesp);
+        addSensesp(sensesp);
         this->disablep(disablep);
         this->propp(propp);
     }
@@ -1869,6 +1902,8 @@ public:
         return true;
     }  // Used under Cover, which expects a bool child
     VPropStrength propStrength() const { return m_propStrength; }
+    bool fromInstanceChain() const { return m_fromInstanceChain; }
+    void fromInstanceChain(bool flag) { m_fromInstanceChain = flag; }
 };
 class AstPull final : public AstNode {
     // @astgen op1 := lhsp : AstNodeExpr
@@ -1950,6 +1985,7 @@ class AstScope final : public AstNode {
     // @astgen ptr := m_aboveScopep : Optional[AstScope]  // Scope above this one in the hierarchy
     // @astgen ptr := m_aboveCellp : Optional[AstCell]  // Cell above this in the hierarchy
     // @astgen ptr := m_modp : AstNodeModule  // Module scope corresponds to
+    // @astgen ptr := m_rtmdp : Optional[AstRtmdHier] // Its RTMD, from V3Scope to linkDotScope
 
     // An AstScope->name() is special: . indicates an uninlined scope, __DOT__ an inlined scope
     string m_name;  // Name
@@ -1983,6 +2019,8 @@ public:
     void aboveScopep(AstScope* nodep) { m_aboveScopep = nodep; }
     AstCell* aboveCellp() const { return m_aboveCellp; }
     void aboveCellp(AstCell* nodep) { m_aboveCellp = nodep; }
+    AstRtmdHier* rtmdp() const { return m_rtmdp; }
+    void rtmdp(AstRtmdHier* nodep) { m_rtmdp = nodep; }
     bool isTop() const VL_MT_SAFE { return aboveScopep() == nullptr; }  // At top of hierarchy
     int threadsGroupWorker() const { return m_threadsGroupWorker; }
     void threadsGroupWorker(int worker) { m_threadsGroupWorker = worker; }
@@ -2018,6 +2056,7 @@ public:
     ASTGEN_MEMBERS_AstSenItem;
     void dump(std::ostream& str) const override;
     void dumpJson(std::ostream& str) const override;
+    const char* broken() const override;
     bool sameNode(const AstNode* samep) const override {
         return edgeType() == VN_DBG_AS(samep, SenItem)->edgeType();
     }
@@ -2166,6 +2205,7 @@ class AstTopScope final : public AstNode {
     //
     // @astgen op1 := senTreesp : List[AstSenTree] // Globally unique sensitivity lists
     // @astgen op2 := scopep : AstScope // The AstScope of the top-leveL
+    // @astgen op3 := rtmdp : Optional[AstRtmdHier] // Descriptor of the top scope
 
     friend class AstNetlist;  // Only the AstNetlist can create one
     AstTopScope(FileLine* fl, AstScope* ascopep)
@@ -2183,6 +2223,8 @@ public:
 class AstTypeTable final : public AstNode {
     // Container for hash of standard data types
     // @astgen op1 := typesp : List[AstNodeDType]
+    // @astgen op2 := rtmdDataTypesp : List[AstNodeRtmdDataType] // Data type descriptors
+    // @astgen op3 := rtmdVarTypesp : List[AstRtmdVarType] // Var type descriptors
     //
     // @astgen ptr := m_constraintRefp : Optional[AstConstraintRefDType]
     // @astgen ptr := m_emptyQueuep : Optional[AstEmptyQueueDType]
@@ -2422,6 +2464,7 @@ class AstVar final : public AstNode {
     bool m_noCReset : 1;  // Do not do automated CReset creation
     bool m_noReset : 1;  // Do not do automated reset/randomization
     bool m_noSubst : 1;  // Do not substitute out references
+    bool m_keepPort : 1;  // Input port of a non-inlined module, kept per instance
     bool m_sampled : 1;  // Sampled timing region
     bool m_substConstOnly : 1;  // Only substitute if constant
     bool m_overriddenParam : 1;  // Overridden parameter by #(...) or defparam
@@ -2489,6 +2532,7 @@ class AstVar final : public AstNode {
         m_noCReset = false;
         m_noReset = false;
         m_noSubst = false;
+        m_keepPort = false;
         m_sampled = false;
         m_substConstOnly = false;
         m_overriddenParam = false;
@@ -2683,6 +2727,8 @@ public:
     void noReset(bool flag) { m_noReset = flag; }
     bool noSubst() const { return m_noSubst; }
     void noSubst(bool flag) { m_noSubst = flag; }
+    bool keepPort() const { return m_keepPort; }
+    void keepPort(bool flag) { m_keepPort = flag; }
     bool processQueue() const { return m_processQueue; }
     void processQueue(bool flag) { m_processQueue = flag; }
     bool sampled() const { return m_sampled; }
@@ -2837,6 +2883,7 @@ public:
         noReset(fromp->noReset());
         noCReset(fromp->noCReset());
         attrSplitVar(fromp->attrSplitVar());
+        keepPort(fromp->keepPort());
     }
     // Reason why the properties of the variable prevent splitting it, nullptr if none
     const char* cannotSplitKindReason() const;
@@ -3263,7 +3310,7 @@ class AstGenBlock final : public AstNodeGen {
     // @astgen op2 := itemsp : List[AstNode]
     std::string m_name;  // Name of block
     const bool m_unnamed;  // Originally unnamed (name change does not affect this)
-    const bool m_implied;  // Not inserted by user
+    bool m_implied;  // Not inserted by user, after V3LinkParse not a hierarchy level
     AstDefaultDisable* m_defaultDisablep = nullptr;  // Default disable iff in this scope
 
 public:
@@ -3281,6 +3328,7 @@ public:
     void name(const std::string& name) override { m_name = name; }
     bool unnamed() const { return m_unnamed; }
     bool implied() const { return m_implied; }
+    void implied(bool flag) { m_implied = flag; }
     AstDefaultDisable* defaultDisablep() const { return m_defaultDisablep; }
     void defaultDisablep(AstDefaultDisable* nodep) { m_defaultDisablep = nodep; }
     // As AstNodeModule::dtypeNameInnerScope(), e.g. 'top.gen[0].'
@@ -3358,7 +3406,6 @@ class AstClass final : public AstNodeModule {
     // dtypeName() as computed from the tree, with 'scope', the prefix for the scope declaring the
     // class
     string dtypeNameCalc(bool full, const string& scope) const;
-    string dtypeNameScope() const;  // Prefix of dtypeName(true) for the scope declaring the class
 
 public:
     AstClass(FileLine* fl, const string& name, const string& libname)
@@ -3398,6 +3445,7 @@ public:
     // With 'full', as for $typename (IEEE 1800-2023 20.6.1), prefixed with the scope declaring
     // the class, e.g. '$unit::Cls#(int,5)', and with the types of parameters in full.
     string dtypeName(bool full) const;
+    string dtypeNameScope() const;  // Prefix of dtypeName(true) for the scope declaring the class
     // dtypeName(true), given 'scope', the prefix for the scope declaring the class, see
     // AstNodeModule::dtypeNameInnerScope()
     string dtypeNameIn(const string& scope) const;
@@ -3421,6 +3469,9 @@ public:
     // Return true if this class is an extension of base class (SLOW)
     // Accepts nullptrs
     static bool isClassExtendedFrom(const AstClass* refClassp, const AstClass* baseClassp);
+    // Return true if the classes are the same, or one is an extension of the other (SLOW)
+    // Accepts nullptrs
+    static bool isClassRelated(const AstClass* ap, const AstClass* bp);
     uint32_t declTokenNum() const override { return m_declTokenNum; }
     void declTokenNumSetMin(uint32_t tokenNum) override {
         m_declTokenNum = std::min(m_declTokenNum, tokenNum);
@@ -3481,6 +3532,9 @@ public:
     bool timescaleMatters() const override { return false; }
     AstClass* classp() const VL_MT_SAFE { return m_classp; }
     void classp(AstClass* classp) { m_classp = classp; }
+    static std::string nameFromClass(const std::string& className) VL_MT_SAFE {
+        return className + "__Vclpkg";
+    }
 };
 class AstIface final : public AstNodeModule {
     // An interface declaration
@@ -3768,8 +3822,8 @@ public:
 class AstSequence final : public AstNodeSchema {
     // Verilog "sequence" definition
     // @astgen op2 := exprp : AstNodeExpr
-    // Set by V3LinkWith when referenced; cleared by V3AssertPre after inlining; if still set
-    // after V3AssertPre, the reference is in an unsupported context
+    // Set by V3LinkWith when referenced, cleared when inlined. If still set in V3AssertPre, the
+    // reference is in an unsupported context
     bool m_referenced = false;
 
 public:

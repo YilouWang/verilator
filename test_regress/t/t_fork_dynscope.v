@@ -42,10 +42,64 @@ class Foo;
     // a dynamic scope
     $display("Incremented arg_v: %0d", ++arg_v);
     if (arg_v != 1) $stop;
+
+    begin
+      // Writes to elements of captured dynamically sized arrays
+      int aa[int];
+      int wa[*];
+      int da[];
+      int q[$];
+      da = new[2];
+      q.push_back(0);
+      fork
+        #10 begin
+          aa[3] = 5;
+          wa["x"] = 6;
+          da[1] = 7;
+          q[0] = 8;
+          q[1] = 9;
+          if (aa[3] != 5) $stop;
+          if (wa["x"] != 6) $stop;
+          if (da[1] != 7) $stop;
+          if (q[0] != 8) $stop;
+          if (q.size() != 2) $stop;
+          if (q[1] != 9) $stop;
+        end
+      join_none
+    end
   endtask
 endclass
 
 module t;
+  int obs_init = 0;
+  int obs_task = 0;
+
+  task automatic run_task();
+    int x = 10;
+    fork
+      obs_task = x;
+    join_none
+    x = 99;
+    #2;
+  endtask
+
+  // A join_none branch only starts once the parent blocks, so it sees later parent writes
+  initial begin
+    automatic int y = 10;
+    fork
+      begin
+        #5;
+        obs_init = y;
+      end
+    join_none
+    #2;
+    y = 99;
+    run_task();
+    #5;
+    if (obs_init != 99) $stop;
+    if (obs_task != 99) $stop;
+  end
+
   initial begin
     Foo foo;
     foo = new;

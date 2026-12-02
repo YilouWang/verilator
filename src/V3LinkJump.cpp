@@ -33,9 +33,9 @@
 
 #include "V3LinkJump.h"
 
-#include "V3AstUserAllocator.h"
 #include "V3Error.h"
 #include "V3UniqueNames.h"
+#include "V3VNUserAllocator.h"
 
 #include <unordered_map>
 #include <vector>
@@ -382,14 +382,11 @@ class LinkJumpVisitor final : public VNVisitor {
         // with calling `kill()` on each element of the queue.
         FileLine* const fl = nodep->fileline();
         AstFork* const targetp = VN_AS(nodep->targetp(), Fork);
-        if (m_ftaskp) {
-            if (!m_ftaskp->exists(
-                    [targetp](const AstNodeBlock* blockp) -> bool { return blockp == targetp; })) {
-                // Disabling a fork, which is within the same task, is not a problem
-                nodep->v3warn(E_UNSUPPORTED, "Unsupported: disabling fork from task / function");
-            }
+        // Functions cannot call the process::killQueue task.
+        if (m_ftaskp && m_ftaskp->verilogFunction()) {
+            nodep->v3warn(E_UNSUPPORTED, "Unsupported: disabling fork from function");
+            return;
         }
-
         AstVar* const processQueuep = getOrCreateForkDisableQueuep(targetp, fl);
         AstStmtExpr* const killStmtp = insertKillStmtp(nodep, processQueuep);
 
@@ -527,9 +524,10 @@ class LinkJumpVisitor final : public VNVisitor {
             VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
             return;
         } else if (!m_ftaskp) {
-            nodep->v3error("Return isn't underneath a task or function");
+            nodep->v3error("Return isn't underneath a task or function (IEEE 1800-2023 12.8)");
         } else if (funcp && !nodep->lhsp() && !funcp->isConstructor()) {
-            nodep->v3error("Return underneath a function should have return value");
+            nodep->v3error(
+                "Return underneath a function should have return value (IEEE 1800-2023 12.8)");
         } else if (!funcp && nodep->lhsp()) {
             nodep->v3error("Return underneath a task shouldn't have return value");
         } else {
@@ -554,7 +552,7 @@ class LinkJumpVisitor final : public VNVisitor {
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
             return;
         } else if (!m_loopp) {
-            nodep->v3error("break isn't underneath a loop");
+            nodep->v3error("break isn't underneath a loop (IEEE 1800-2023 12.8)");
         } else {
             // Jump to the end of the loop
             AstJumpBlock* const blockp = getJumpBlock(m_loopp, false);
@@ -566,7 +564,7 @@ class LinkJumpVisitor final : public VNVisitor {
     void visit(AstContinue* nodep) override {
         iterateChildren(nodep);
         if (!m_loopp) {
-            nodep->v3error("continue isn't underneath a loop");
+            nodep->v3error("continue isn't underneath a loop (IEEE 1800-2023 12.8)");
         } else {
             // Jump to the end of this iteration
             // If a "for" loop then need to still do the post-loop increment
@@ -608,8 +606,10 @@ class LinkJumpVisitor final : public VNVisitor {
                 // A disable wrapper runs part of the enclosing process
                 const AstForkItem* const itemp = VN_CAST(abovep, ForkItem);
                 if (VN_IS(abovep, NodeProcedure) || (itemp && !itemp->disableWrapper())) {
-                    beginp->addStmtsp(new AstDisableTargetBody{
-                        beginp->fileline(), beginp->stmtsp()->unlinkFrBackWithNext()});
+                    // Relinked, as the body may be under iteration
+                    VNRelinker relinker;
+                    AstNodeStmt* const stmtsp = beginp->stmtsp()->unlinkFrBackWithNext(&relinker);
+                    relinker.relink(new AstDisableTargetBody{beginp->fileline(), stmtsp});
                 }
             }
             if (existsBlockAbove(beginp->name())) {
@@ -637,7 +637,7 @@ class LinkJumpVisitor final : public VNVisitor {
             }
         } else {
             nodep->v3fatalSrc("Disable linked with node of unhandled type "
-                              << targetp->prettyTypeName());
+                              << targetp->prettyTypeNameQ());
         }
         nodep->unlinkFrBack();
         VL_DO_DANGLING(pushDeletep(nodep), nodep);

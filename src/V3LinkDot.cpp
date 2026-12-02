@@ -173,6 +173,7 @@ class LinkDotState final {
     // NODE STATE
     // Cleared on Netlist
     //  AstNodeModule::user1p()         // VSymEnt*.      Last symbol created for this node
+    //  AstPin::user1p()                // VSymEnt*.      Scope of a defparam, for its value
     //  AstNodeModule::user2()          // bool.          Currently processing for recursion check
     //  ...  Note maybe more than one, as can be multiple hierarchy places
     //  AstVarScope::user2p()           // AstVarScope*.  Base alias for AstInline of this signal
@@ -210,6 +211,9 @@ private:
         m_implicitNameSet;  // For [module][signalname] if we can implicitly create it
     std::array<ScopeAliasMap, SAMN__MAX> m_scopeAliasMap;  // Map of <lhs,rhs> aliases
     std::vector<VSymEnt*> m_ifaceVarSyms;  // List of AstIfaceRefDType's to be imported
+    std::vector<VSymEnt*> m_shadowingSyms;  // Generate blocks that replaced a same-named one
+    // Each instance of a module, as modp->user1p() keeps only the last
+    std::unordered_map<const AstNodeModule*, std::vector<VSymEnt*>> m_modInstSyms;
     IfaceModSyms m_ifaceModSyms;  // List of AstIface+Symbols to be processed
     const VLinkDotStep m_step;  // Operational step
 
@@ -313,7 +317,7 @@ public:
         } else if (VN_IS(nodep, Task)) {
             return "task";
         } else {
-            return nodep->prettyTypeName();
+            return nodep->prettyTypeNameQ();
         }
     }
 
@@ -404,6 +408,27 @@ public:
         m_packageEntp->fallbackp(dunitEntp());
         rootEntp()->insert("$packages ", m_packageEntp);
     }
+    // When an upward reference resolves to different targets from different instances of its
+    // module, mark each module it resolves outside of, so V3Param specializes them per context
+    void markUpwardEscapes(AstNodeModule* modp, const string& ident, const string& altIdent) {
+        std::vector<AstNodeModule*> escapedModps{modp};
+        std::set<const AstNode*> targetps;
+        for (VSymEnt* const instSymp : m_modInstSyms[modp]) {
+            for (VSymEnt* symp = instSymp->parentp(); symp; symp = symp->parentp()) {
+                const AstCell* const cellp = VN_CAST(symp->nodep(), Cell);
+                if (cellp && cellp->modp()->origName() == ident) {
+                    targetps.insert(cellp);
+                    break;
+                } else if (VSymEnt* const foundp = findWithAltFallback(symp, ident, altIdent)) {
+                    targetps.insert(foundp->nodep());
+                    break;
+                }
+                if (cellp) escapedModps.push_back(cellp->modp());
+            }
+        }
+        if (targetps.size() < 2) return;
+        for (AstNodeModule* const escModp : escapedModps) escModp->hasUpwardRef(true);
+    }
     VSymEnt* insertTopCell(AstNodeModule* nodep, const string& scopename) {
         // Only called on the module at the very top of the hierarchy
         VSymEnt* const symp = new VSymEnt{&m_syms, nodep};
@@ -441,6 +466,7 @@ public:
         if (nodep->modp()) nodep->modp()->user1p(symp);
         checkDuplicate(abovep, nodep, nodep->origName());
         abovep->reinsert(nodep->origName(), symp);
+        if (nodep->modp() && !forScopeCreation()) m_modInstSyms[nodep->modp()].push_back(symp);
         if (forScopeCreation() && abovep != modSymp && !modSymp->findIdFlat(nodep->name())) {
             // If it's foo_DOT_bar, we need to be able to find it under "foo_DOT_bar" too.
             // Duplicates are possible, as until resolve generates might
@@ -492,8 +518,41 @@ public:
         nodep->user1p(symp);
         if (name != "") checkDuplicate(abovep, nodep, name);
         // Duplicates are possible, as until resolve generates might have 2 same cells under an if
-        abovep->reinsert(name, symp);
+        VSymEnt* const replacedp = abovep->reinsert(name, symp);
+        if (replacedp && VN_IS(nodep, GenBlock) && VN_IS(replacedp->nodep(), GenBlock)) {
+            symp->shadowedp(replacedp);
+            m_shadowingSyms.push_back(symp);
+        }
         return symp;
+    }
+    void linkShadowed() {
+        for (VSymEnt* const headp : m_shadowingSyms) linkAlternatives(ownChain(headp));
+    }
+    static std::vector<VSymEnt*> ownChain(VSymEnt* symp) {
+        // Entry and the same-named generate blocks it replaced within the same table
+        std::vector<VSymEnt*> chain;
+        for (VSymEnt* curp = symp; curp && curp->parentp() == symp->parentp();
+             curp = curp->shadowedp()) {
+            chain.push_back(curp);
+        }
+        return chain;
+    }
+    static void linkAlternatives(const std::vector<VSymEnt*>& altps) {
+        // Chain same-named entries of generate alternatives, newest first, and recursively
+        // their same-named children, so a dotted path through any alternative resolves
+        for (size_t i = 0; i + 1 < altps.size(); ++i) altps[i]->shadowedp(altps[i + 1]);
+        std::map<string, std::vector<VSymEnt*>> childps;
+        for (VSymEnt* const altp : altps) {
+            for (const auto& it : *altp) {
+                if (it.second->parentp() != altp) continue;  // Imported or aliased
+                for (VSymEnt* const childp : ownChain(it.second)) {
+                    childps[it.first].push_back(childp);
+                }
+            }
+        }
+        for (const auto& it : childps) {
+            if (it.second.size() > 1) linkAlternatives(it.second);
+        }
     }
     VSymEnt* insertSym(VSymEnt* abovep, const string& name, AstNode* nodep,
                        AstNodeModule* classOrPackagep) {
@@ -762,7 +821,7 @@ private:
     }
 
     VSymEnt* findWithAltFlat(VSymEnt* symp, const string& name, const string& altname) {
-        VSymEnt* findp = symp->findIdFlat(name);
+        VSymEnt* findp = symp->findIdFlatOrShadowed(name);
         if (findp) return findp;
         if (altname != "") {
             UINFO(8, "     alt flat");
@@ -833,7 +892,9 @@ public:
                 // Move up and check cellname + modname
                 else {
                     bool crossedCell = false;  // Crossed a cell boundary
+                    const AstCell* fromCellp = nullptr;  // Instance first resolved outside of
                     while (lookupSymp) {
+                        if (!fromCellp) fromCellp = VN_CAST(lookupSymp->nodep(), Cell);
                         lookupSymp = lookupSymp->parentp();
                         cellp = lookupSymp ? VN_CAST(lookupSymp->nodep(), Cell)
                                            : nullptr;  // Replicated above
@@ -859,6 +920,9 @@ public:
                         }
                     }
                     if (!lookupSymp) return nullptr;  // Not found
+                    if (fromCellp && !forScopeCreation()) {
+                        markUpwardEscapes(fromCellp->modp(), ident, altIdent);
+                    }
                 }
             } else {  // Searching for middle path component, must be a cell or interface port
                 VSymEnt* findSymp = findWithAltFlat(lookupSymp, ident, altIdent);
@@ -871,7 +935,8 @@ public:
                     // top__DOT__slave_inst__DOT__bus
                     UINFO(8, "     middle-path: trying prefixed lookup for '" << ident << "'\n");
                     string baddot;
-                    findSymp = findSymPrefixed(lookupSymp, ident, baddot, /*fallback=*/true);
+                    findSymp = findSymPrefixed(lookupSymp, ident, baddot, /*fallback=*/true,
+                                               /*dotted=*/true);
                     UINFO(8, "     middle-path: prefixed lookup result: "
                                  << (findSymp ? "found" : "not found") << "\n");
                     if (findSymp) {
@@ -983,9 +1048,10 @@ public:
     }
 
     VSymEnt* findSymPrefixed(VSymEnt* lookupSymp, const string& dotname, string& baddot,
-                             bool fallback) {
+                             bool fallback, bool dotted) {
         // Find symbol in given point in hierarchy, allowing prefix (post-Inline)
         // For simplicity lookupSymp may be passed nullptr result from findDotted
+        // If dotted, lookupSymp was named by the reference, so its shadowed blocks also apply
         if (!lookupSymp) return nullptr;
         UINFO(8, "    findSymPrefixed "
                      << dotname << " under se" << cvtToHex(lookupSymp)
@@ -995,10 +1061,10 @@ public:
         string prefix = lookupSymp->symPrefix();
         VSymEnt* foundp = nullptr;
         while (!foundp) {
-            if (fallback) {
-                foundp = lookupSymp->findIdFallback(prefix + dotname);  // Might be nullptr
-            } else {
-                foundp = lookupSymp->findIdFlat(prefix + dotname);  // Might be nullptr
+            foundp = dotted ? lookupSymp->findIdFlatOrShadowed(prefix + dotname)
+                            : lookupSymp->findIdFlat(prefix + dotname);  // Might be nullptr
+            if (!foundp && fallback && lookupSymp->fallbackp()) {
+                foundp = lookupSymp->fallbackp()->findIdFallback(prefix + dotname);
             }
             if (prefix.empty()) break;
             const string nextPrefix = removeLastInlineScope(prefix);
@@ -1483,7 +1549,11 @@ class LinkDotFindVisitor final : public VNVisitor {
     void visit(AstCell* nodep) override {  // FindVisitor::
         UINFO(5, "   CELL under " << m_scope << " is " << nodep);
         // Process XREFs/etc inside pins
-        if (nodep->recursive() && m_inRecursion) return;
+        if (nodep->recursive() && m_inRecursion) {
+            // Do not expand again, resolve the name to the existing expansion of the clone
+            m_curSymp->reinsert(nodep->origName(), m_statep->getNodeSym(nodep->modp()));
+            return;
+        }
         iterateChildren(nodep);
         // Recurse in, preserving state
         VL_RESTORER_COPY(m_scope);
@@ -1723,10 +1793,8 @@ class LinkDotFindVisitor final : public VNVisitor {
         }
         // Recurse into all children
         for (AstNode* childp : {nodep->op1p(), nodep->op2p(), nodep->op3p(), nodep->op4p()}) {
-            while (childp) {
-                AstNode* const nextp = childp->nextp();
-                rewriteIfacePortRefsSingle(childp, portName);
-                childp = nextp;
+            for (AstNode* const subp : VNList<AstNode>{childp}) {
+                rewriteIfacePortRefsSingle(subp, portName);
             }
         }
     }
@@ -2105,8 +2173,8 @@ class LinkDotFindVisitor final : public VNVisitor {
             if (const VSymEnt* const typedefEntp = m_curSymp->findIdFallback(m_hierParamsName)) {
                 const AstModule* modp = VN_CAST(typedefEntp->nodep(), Module);
 
-                for (const AstNode* stmtp = modp ? modp->stmtsp() : nullptr; stmtp;
-                     stmtp = stmtp->nextp()) {
+                for (const AstNode* const stmtp :
+                     VNList<AstNode>{modp ? modp->stmtsp() : nullptr}) {
                     const AstTypedef* tdefp = VN_CAST(stmtp, Typedef);
 
                     if (tdefp && tdefp->name() == nodep->name() && m_statep->forPrimary()) {
@@ -2578,6 +2646,16 @@ class LinkDotParamVisitor final : public VNVisitor {
             pinImplicitExprRecurse(nodep->exprp());
         }
     }
+    static bool namedBySamePath(const VSymEnt* foundp, const VSymEnt* altp, size_t depth) {
+        // Whether altp is reached by the same depth-component path as foundp, as opposed to
+        // being a same-named entry of an alternative the path did not pass through
+        for (; altp != foundp; --depth) {
+            if (!depth) return false;
+            foundp = foundp->parentp();
+            altp = altp->parentp();
+        }
+        return true;
+    }
     void visit(AstDefParam* nodep) override {  // ParamVisitor::
         iterateChildren(nodep);
         AstParseRef* const targetp = VN_CAST(nodep->targetp(), ParseRef);
@@ -2598,22 +2676,64 @@ class LinkDotParamVisitor final : public VNVisitor {
         UASSERT_OBJ(!hasPartSelect && !path.empty(), nodep, "Unexpected defparam path shape");
         string baddot;
         VSymEnt* okSymp = nullptr;
-        VSymEnt* const foundp = m_statep->findDotted(
-            nodep->fileline(), m_statep->getNodeSym(nodep), path, baddot, okSymp, true);
-        AstCell* const cellp = foundp ? VN_AS(foundp->nodep(), Cell) : nullptr;
+        VSymEnt* const scopeSymp = m_statep->getNodeSym(nodep);
+        VSymEnt* const foundp
+            = m_statep->findDotted(nodep->fileline(), scopeSymp, path, baddot, okSymp, true);
+        // Same-named instances of other generate alternatives, as V3Param keeps at most one
+        std::vector<VSymEnt*> altps;
+        const size_t depth = std::count(path.begin(), path.end(), '.') + 1;
+        for (VSymEnt* altp = foundp; altp; altp = altp->shadowedp()) {
+            if (namedBySamePath(foundp, altp, depth)) altps.push_back(altp);
+        }
+        AstCell* cellp = nullptr;
+        bool nonCellAlt = false;
+        for (VSymEnt* const altp : altps) {
+            AstCell* const altCellp = VN_CAST(altp->nodep(), Cell);
+            if (!altCellp) {
+                nonCellAlt = true;
+            } else if (!cellp) {
+                cellp = altCellp;
+            }
+        }
         if (!cellp) {
             nodep->v3error("In defparam, instance " << path << " never declared");
+        } else if (nonCellAlt) {
+            nodep->v3warn(E_UNSUPPORTED, "Unsupported: defparam of instance that another generate "
+                                         "alternative declares as other than an instance: "
+                                             << path);
         } else {
-            AstNodeExpr* const exprp = nodep->rhsp()->unlinkFrBack();
-            UINFO(9, "Defparam cell " << path << "." << name << " attach-to " << cellp
-                                      << "  <= " << exprp);
-            // Don't need to check the name of the defparam exists.  V3Param does.
-            AstPin* const pinp = new AstPin{nodep->fileline(),
-                                            -1,  // Pin# not relevant
-                                            name, exprp};
-            pinp->param(true);
-            pinp->paramPath(path);
-            cellp->addParamsp(pinp);
+            // Path from the defparam's scope, if the instance is under it
+            string belowPath;
+            const VSymEnt* symp = foundp;
+            for (; symp && symp != scopeSymp; symp = symp->parentp()) {
+                belowPath = VString::dot(symp->nodep()->name(), ".", belowPath);
+            }
+            // If under it, V3Param passes the value down from each instance of this module, so
+            // it uses the parameters of the module declaring it (IEEE 1800-2023 23.10.1)
+            AstNodeExpr* const exprp = symp ? nullptr : nodep->rhsp()->unlinkFrBack();
+            for (VSymEnt* const altp : altps) {
+                AstCell* const altCellp = VN_AS(altp->nodep(), Cell);
+                AstNodeExpr* const altExprp
+                    = (exprp && altCellp != cellp) ? exprp->cloneTree(false) : exprp;
+                UINFO(9, "Defparam cell " << path << "." << name << " attach-to " << altCellp
+                                          << "  <= " << altExprp);
+                // Don't need to check the name of the defparam exists.  V3Param does.
+                AstPin* const pinp = new AstPin{nodep->fileline(),
+                                                -1,  // Pin# not relevant
+                                                name, altExprp};
+                pinp->param(true);
+                pinp->paramPath(path);
+                altCellp->addParamsp(pinp);
+                // For the value, see ResolveVisitor::visit(AstPin)
+                if (altExprp) pinp->user1p(scopeSymp);
+            }
+            if (!exprp) {
+                pushDeletep(nodep->pathp()->unlinkFrBack());
+                targetp->replaceWith(
+                    new AstVarXRef{targetp->fileline(), name, belowPath, VAccess::WRITE});
+                VL_DO_DANGLING(pushDeletep(targetp), targetp);
+                return;
+            }
         }
         VL_DO_DANGLING(nodep->unlinkFrBack()->deleteTree(), nodep);
     }
@@ -2736,6 +2856,8 @@ class LinkDotScopeVisitor final : public VNVisitor {
     VSymEnt* m_modSymp = nullptr;  // Symbol entry for current module
     // Deferred AliasScope processing - must be done outer-to-inner for correct alias resolution
     std::vector<std::pair<AstAliasScope*, VSymEnt*>> m_deferredAliasScopes;
+    std::vector<AstRtmdIfaceRef*> m_rtmdIfaceRefs;  // RtmdIfaceRefs to resolve at the end
+    std::vector<AstScope*> m_scopesWithRtmdp;  // Scopes with a rtmdp() set
 
     // METHODS
 public:
@@ -2768,9 +2890,20 @@ private:
         ap = getAlias(ap);
         bp = getAlias(bp);
         if (ap == bp) return;
+        AstVar* const aVarp = ap->varp();
+        AstVar* const bVarp = bp->varp();
+        // V3Const constified one side before aliasing, as it cannot know about strengths.
+        // Undo that here, where both the alias and the strength assignment are known.
+        if (aVarp->hasStrengthAssignment() || bVarp->hasStrengthAssignment()) {
+            // Propagate, so later aliases of this set are covered
+            for (AstVar* const varp : {aVarp, bVarp}) {
+                varp->hasStrengthAssignment(true);
+                varp->isConst(false);
+                // A leftover value would still be propagated by V3Const
+                if (AstNode* const valuep = varp->valuep()) valuep->unlinkFrBack()->deleteTree();
+            }
+        }
         const bool aWins = [&]() {
-            const AstVar* const aVarp = ap->varp();
-            const AstVar* const bVarp = bp->varp();
             // A primary IO is accessed directly by the user of the model, so must survive
             UASSERT_OBJ(!aVarp->isPrimaryIO() || !bVarp->isPrimaryIO(), ap,
                         "Alias of two primary IOs");
@@ -2816,6 +2949,7 @@ private:
             m_statep->insertIfaceModSym(ifacep, m_modSymp);
         }
         m_scopep = nodep;
+        if (nodep->rtmdp()) m_scopesWithRtmdp.push_back(nodep);
         iterateChildren(nodep);
     }
     void visit(AstVarScope* nodep) override {  // ScopeVisitor::
@@ -2902,6 +3036,10 @@ private:
         iterateChildren(nodep);
         VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
     }
+    void visit(AstRtmdIfaceRef* nodep) override {  // ScopeVisitor::
+        // Defer until all alias scopes are resolved
+        m_rtmdIfaceRefs.push_back(nodep);
+    }
     void visit(AstAliasScope* nodep) override {  // ScopeVisitor::
         // Defer AliasScope processing - must process outer scopes before inner ones
         // so that nested interface port alias resolution works correctly
@@ -2968,6 +3106,23 @@ private:
         // We have stored the link, we don't need these any more
         VL_DO_DANGLING(nodep->unlinkFrBack()->deleteTree(), nodep);
     }
+    void processRtmdIfaceRefs() {
+        // Link each descriptor interface reference to the inlined scope of the target interface
+        for (AstRtmdIfaceRef* const nodep : m_rtmdIfaceRefs) {
+            AstVarScope* const vscp = nodep->refp()->varScopep();
+            const AstVarScope* const ifaceVscp = getAlias(vscp);
+            // The scope of the interface instance, which is never the top, so has a descriptor
+            AstRtmdHier* const levelp = ifaceVscp->scopep()->rtmdp();
+            UASSERT_OBJ(levelp, nodep, "Interface reference target has no descriptor");
+            nodep->ifaceRtmdp(levelp);
+            // The reference is not needed any more
+            pushDeletep(nodep->refp()->unlinkFrBack());
+        }
+        m_rtmdIfaceRefs.clear();
+        // Scope to descriptor links are not needed any more
+        for (AstScope* const scopep : m_scopesWithRtmdp) scopep->rtmdp(nullptr);
+        m_scopesWithRtmdp.clear();
+    }
     void processDeferredAliasScopes() {
         // Sort by hierarchy depth (shallower first) so outer aliases are resolved before inner
         // Pre-compute depth map to avoid O(N log N * D) complexity in sort comparisons
@@ -3006,6 +3161,8 @@ public:
         iterate(rootp);
         // Process deferred AliasScopes in outer-to-inner order
         processDeferredAliasScopes();
+        // Then the descriptor interface references that depend on them
+        processRtmdIfaceRefs();
     }
     ~LinkDotScopeVisitor() override = default;
 };
@@ -3307,7 +3464,9 @@ class LinkDotResolveVisitor final : public VNVisitor {
     VSymEnt* m_pinSymp = nullptr;  // SymEnt for pin lookups
     VSymEnt* m_randSymp = nullptr;  // SymEnt for randomize target class's lookups
     const AstCell* m_cellp = nullptr;  // Current cell
+    const AstPin* m_pinp = nullptr;  // Current pin
     AstNodeModule* m_modp = nullptr;  // Current module
+    AstGenBlock* m_genBlockp = nullptr;  // Current generate block
     AstNodeFTask* m_ftaskp = nullptr;  // Current function/task
     AstMethodCall* m_randMethodCallp = nullptr;  // Current randomize() method call
     int m_modportNum = 0;  // Uniqueify modport numbers
@@ -3340,12 +3499,14 @@ class LinkDotResolveVisitor final : public VNVisitor {
     struct DotStates final {
         DotPosition m_dotPos;  // Scope part of dotted resolution
         VSymEnt* m_dotSymp;  // SymEnt for dotted AstParse lookup
+        AstVar* m_dotIfaceVarp;  // Interface port var for dotted modport lookup
         const AstDot* m_dotp;  // Current dot
         bool m_super;  // Starts with super reference
         bool m_unresolvedCell;  // Unresolved cell, needs help from V3Param
         bool m_unresolvedClass;  // Unresolved class reference, needs help from V3Param
         bool m_unresolvedGenericIface;  // Unresolved generic interface, needs help from V3Param
         bool m_genBlk;  // Contains gen block reference
+        bool m_genIfBlk;  // Contains generate if/case block reference, V3Param may prune
         AstNode* m_unlinkedScopep;  // Unresolved scope, needs corresponding VarXRef
         AstDisable* m_disablep;  // Disable statement under which the reference is
         bool m_dotErr;  // Error found in dotted resolution, ignore upwards
@@ -3355,6 +3516,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
         void init(VSymEnt* curSymp, bool unresolvedClass = false) {
             m_dotPos = DP_NONE;
             m_dotSymp = curSymp;
+            m_dotIfaceVarp = nullptr;
             m_dotp = nullptr;
             m_super = false;
             m_dotErr = false;
@@ -3363,6 +3525,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
             m_unresolvedClass = unresolvedClass;
             m_unresolvedGenericIface = false;
             m_genBlk = false;
+            m_genIfBlk = false;
             m_unlinkedScopep = nullptr;
             m_disablep = nullptr;
         }
@@ -3381,10 +3544,16 @@ class LinkDotResolveVisitor final : public VNVisitor {
             if (m_unresolvedClass) sstr << "  [unrClass]";
             if (m_unresolvedGenericIface) sstr << "  [unrGIface]";
             if (m_genBlk) sstr << "  [genBlk]";
+            if (m_genIfBlk) sstr << "  [genIfBlk]";
             sstr << "  txt=" << m_dotText;
             return sstr.str();
         }
     } m_ds;  // State to preserve across recursions
+
+    // True if the lookup point is the current generate block itself
+    bool inGenBlockScope() const {
+        return m_genBlockp && m_curSymp == m_statep->getNodeSym(m_genBlockp);
+    }
 
     // METHODS - Variables
     AstVar* createImplicitVar(VSymEnt* /*lookupSymp*/, AstParseRef* nodep, AstNodeModule* modp,
@@ -3415,6 +3584,12 @@ class LinkDotResolveVisitor final : public VNVisitor {
             = new AstVar{nodep->fileline(), VVarType::WIRE, nodep->name(), VFlagLogicPacked{}, 1};
         newp->lifetime(VLifetime::STATIC_IMPLICIT);
         newp->trace(modp->modTrace());
+        if (inGenBlockScope()) {
+            // Local to the generate block (IEEE 1800-2023 6.10)
+            m_genBlockp->addItemsp(newp);
+            m_statep->insertSym(m_curSymp, newp->name(), newp, nullptr /*classOrPackagep*/);
+            return newp;
+        }
         modp->addStmtsp(newp);
         // Link it to signal list, must add the variable under the module;
         // current scope might be lower now
@@ -3463,7 +3638,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
 
         // Look up virtual port name in modport symbol table
         string baddot;
-        VSymEnt* const virtPortp = m_statep->findSymPrefixed(modportSymp, portName, baddot, true);
+        VSymEnt* const virtPortp
+            = m_statep->findSymPrefixed(modportSymp, portName, baddot, true, true);
         if (!virtPortp) return nullptr;
 
         // Symbol may point to VarScope or Var
@@ -3472,7 +3648,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
         // Symbol points to Var - look up VarScope by name in interface cell
         if (const AstVar* const realVarp = VN_CAST(virtPortp->nodep(), Var)) {
             VSymEnt* const realFoundp
-                = m_statep->findSymPrefixed(ifaceCellSymp, realVarp->name(), baddot, true);
+                = m_statep->findSymPrefixed(ifaceCellSymp, realVarp->name(), baddot, true, true);
             return realFoundp ? VN_CAST(realFoundp->nodep(), VarScope) : nullptr;
         }
         return nullptr;
@@ -3538,6 +3714,24 @@ class LinkDotResolveVisitor final : public VNVisitor {
         AstVar* const ifaceTopVarp = ifaceSymp ? VN_AS(ifaceSymp->nodep(), Var) : nullptr;
         UASSERT_OBJ(ifaceTopVarp, nodep, "Can't find interface var ref: " << findName);
         return ifaceTopVarp;
+    }
+    AstVar* resolveModportIfaceVarp(AstParseRef* nodep) {
+        if (m_ds.m_dotIfaceVarp) return m_ds.m_dotIfaceVarp;
+        if (AstCell* const cellp = VN_CAST(m_ds.m_dotSymp->nodep(), Cell)) {
+            UASSERT_OBJ(VN_IS(cellp->modp(), Iface), nodep,
+                        "Modport not referenced from underneath an interface");
+            VSymEnt* const cellEntp = m_statep->getNodeSym(cellp);
+            UASSERT_OBJ(cellEntp, nodep, "No interface sym entry");
+            // Drop __BRA__??__KET__ as cells lack that naming yet
+            return findIfaceTopVarp(nodep, cellEntp->parentp(), cellp->name());
+        }
+        return nullptr;
+    }
+    AstVarXRef* newIfaceXRef(FileLine* fl, AstVar* varp, const string& dotted) {
+        AstVarXRef* const refp = new AstVarXRef{fl, varp, dotted, VAccess::READ};
+        // Relinked once V3Param has elaborated the generate blocks
+        refp->containsGenBlock(m_ds.m_genBlk);
+        return refp;
     }
     AstRSProd* findProd(AstNode* nodep, VSymEnt* parentEntp, const string& name) {
         const VSymEnt* const foundp = parentEntp->findIdFallback(name);
@@ -3628,6 +3822,20 @@ class LinkDotResolveVisitor final : public VNVisitor {
                           << " search start due to inlinedDots=" << inlinedDots);
         return dotSymp;
     }
+    string resolvedScopePath(const VSymEnt* symp) const {
+        // Use the resolved symbol's ancestry, independent of the reference's spelling.
+        // Descendants are module-relative; upward references retain their rooted path.
+        std::vector<string> scopes;
+        for (; symp != m_modSymp && symp->parentp(); symp = symp->parentp()) {
+            scopes.emplace_back(AstNode::dedotName(symp->nodep()->name()));
+        }
+        string path;
+        for (auto it = scopes.crbegin(); it != scopes.crend(); ++it) {
+            if (!path.empty()) path += '.';
+            path += *it;
+        }
+        return path;
+    }
     VSymEnt* findDottedRefSymp(AstNode* nodep, VSymEnt* lookupSymp, const string& dotted,
                                string& baddot, VSymEnt*& okSymp, bool* modportp = nullptr) {
         // Return scope to search for a relinked hierarchical reference
@@ -3643,9 +3851,17 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 << nodep->warnContextPrimary());
             return nullptr;
         }
+        if (AstVarXRef* const xrefp = VN_CAST(nodep, VarXRef)) {
+            xrefp->resolvedDotted(resolvedScopePath(dotSymp));
+        }
         if (const AstVar* const varp = VN_CAST(dotSymp->nodep(), Var)) {
             if (const AstIfaceRefDType* const ifaceRefp
                 = VN_CAST(varp->childDTypep(), IfaceRefDType)) {
+                // An interface port left unconnected after an error was never specialized
+                if (!m_statep->existsNodeSym(ifaceRefp->ifacep())) {
+                    UASSERT_OBJ(V3Error::errorCount(), nodep, "Interface without symbol entry");
+                    return nullptr;
+                }
                 if (ifaceRefp->modportp()) {
                     dotSymp = m_statep->getNodeSym(ifaceRefp->modportp());
                     if (modportp) *modportp = true;
@@ -3697,6 +3913,11 @@ class LinkDotResolveVisitor final : public VNVisitor {
     // 'randomize() with' target class not yet specialized; defer to post-V3Param pass
     bool randTargetUnresolved() const {
         return m_statep->forPrimary() && m_currentWithp && m_randMethodCallp && !m_randSymp;
+    }
+    // Is 'nodep', found in a class, read through an object (member variable or method)?
+    static bool isObjectMember(const AstNode* nodep) {
+        if (const AstVar* const varp = VN_CAST(nodep, Var)) return !varp->isParam();
+        return VN_IS(nodep, NodeFTask);
     }
     // Is 'funcp' of 'classp' virtual, directly or by overriding a virtual method of a base
     // class (IEEE 1800-2023 8.20)
@@ -3903,19 +4124,35 @@ class LinkDotResolveVisitor final : public VNVisitor {
         if (nodep && nodep->isParam()) nodep->usedParam(true);
     }
 
+    static bool isTypeDecl(const AstNode* nodep) {
+        return VN_IS(nodep, Typedef) || VN_IS(nodep, ParamTypeDType) || VN_IS(nodep, Class);
+    }
+    // Find a type inherited by the class of the symbol table, where the class hides its name
+    static VSymEnt* findInheritedType(const VSymEnt* symp, const string& name) {
+        const AstClass* const classp = VN_CAST(symp->nodep(), Class);
+        if (!classp) return nullptr;
+        for (const AstClassExtends* cextp = classp->extendsp(); cextp;
+             cextp = VN_AS(cextp->nextp(), ClassExtends)) {
+            // Types are not inherited through 'implements' (IEEE 1800-2023 8.26.3), and a base
+            // class still to be parameterized is not searched, as for other names
+            AstClass* const basep = cextp->classOrNullp();
+            if (!basep || cextp->isImplements()) continue;
+            VSymEnt* const foundp = LinkDotState::getNodeSym(basep)->findIdFlat(name);
+            if (foundp && isTypeDecl(foundp->nodep())) return foundp;
+        }
+        return nullptr;
+    }
     static VSymEnt* findIdFallbackSkipMemberDType(VSymEnt* lookp, const string& name) {
         VSymEnt* shadowEntp = nullptr;  // Shadowing variable: not a type, kept for error report
         while (lookp) {
             VSymEnt* const foundp = lookp->findIdFlat(name);
             if (foundp && !VN_IS(foundp->nodep(), MemberDType)) {
                 // Non-type entries are not type candidates
-                // (IEEE 1800-2023 6.18); skip them so an enclosing
+                // (IEEE 1800-2023 6.18); skip them so an inherited or enclosing
                 // type is found, but keep one to preserve the "found: ..." error.
-                if (VN_IS(foundp->nodep(), Typedef) || VN_IS(foundp->nodep(), ParamTypeDType)
-                    || VN_IS(foundp->nodep(), Class)) {
-                    return foundp;
-                }
+                if (isTypeDecl(foundp->nodep())) return foundp;
                 if (!shadowEntp) shadowEntp = foundp;
+                if (VSymEnt* const typep = findInheritedType(lookp, name)) return typep;
             }
             lookp = lookp->fallbackp();
         }
@@ -3963,27 +4200,15 @@ class LinkDotResolveVisitor final : public VNVisitor {
         }
         return nullptr;
     }
-    static const AstVar* getNextVarp(const AstNode* stmtsp) {
-        // Only IO ports, as parameters are on paramsp(), not the pinsp() list paired here
-        while (stmtsp) {
-            if (const AstVar* const varp = VN_CAST(stmtsp, Var)) {
-                if (varp->isIO()) return varp;
-            }
-            stmtsp = stmtsp->nextp();
-        }
-        return nullptr;
-    }
-    // Introduce implicit parameters for modules with generic interafeces
-    void addImplicitParametersOfGenericIface(AstCell* const nodep, const AstModule* const modp) {
+    // Introduce implicit parameters for modules with generic interfaces
+    void addImplicitParametersOfGenericIface(AstCell* const nodep) {
         // Get Param number
         int paramNum = 1 + static_cast<int>(nodep->paramspList().size());
 
         // Add each implicit parameter type
-        const AstVar* modIfaceVarp = getNextVarp(modp->stmtsp());
-        for (const AstPin* pinp = nodep->pinsp(); pinp && modIfaceVarp;
-             pinp = VN_CAST(pinp->nextp(), Pin),
-                           modIfaceVarp = getNextVarp(modIfaceVarp->nextp())) {
-            if (modIfaceVarp->varType() != VVarType::IFACEREF
+        for (const AstPin* const pinp : VNList<AstPin>{nodep->pinsp()}) {
+            const AstVar* const modIfaceVarp = pinp->modVarp();
+            if (!modIfaceVarp || !modIfaceVarp->isIfaceRef()
                 || !VN_IS(modIfaceVarp->childDTypep()->elemDTypep(), IfaceGenericDType)) {
                 continue;
             }
@@ -4044,9 +4269,6 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     if (refp->cellp()->paramsp()) {
                         newIfaceRefp->addParamsp(refp->cellp()->paramsp()->cloneTree(true));
                     }
-                    UASSERT_OBJ(pinp->name().find("__pinNumber") == 0
-                                    || pinp->name() == modIfaceVarp->name(),
-                                pinp, "Not found interface with such name");
                     AstPin* const newPinp
                         = new AstPin{pinp->fileline(), paramNum,
                                      "__VGIfaceParam" + modIfaceVarp->name(), newIfaceRefp};
@@ -4167,8 +4389,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
 
                 if (m_statep->forPrimary())
                     if (const AstModule* const modp = VN_CAST(nodep->modp(), Module)) {
-                        if (modp->hasGenericIface())
-                            addImplicitParametersOfGenericIface(nodep, modp);
+                        if (modp->hasGenericIface()) addImplicitParametersOfGenericIface(nodep);
                     }
             }
         }
@@ -4195,11 +4416,50 @@ class LinkDotResolveVisitor final : public VNVisitor {
             iterateChildren(nodep);
         }
     }
+    void visit(AstDefParam* nodep) override {
+        // Not the target, as the pin LinkDotParamVisitor added for it is linked instead, and
+        // V3Param finds the target in each instance of this module
+        LINKDOT_VISIT_START();
+        iterate(nodep->rhsp());
+    }
     void visit(AstPin* nodep) override {
         // Pin: Link to submodule's port
         LINKDOT_VISIT_START();
         checkNoDot(nodep);
-        iterateChildren(nodep);
+        if (AstParseRef* const refp
+            = nodep->param() ? VN_CAST(nodep->exprp(), ParseRef) : nullptr) {
+            // A type parameter's value is a type, which a variable of the same name does not
+            // hide (IEEE 1800-2023 6.18), e.g. 'cls' in 'mailbox #(cls) fifo; cls cls;'. Other
+            // values keep the usual lookup, which also checks the declaration order.
+            const VSymEnt* const paramp
+                = m_pinSymp ? m_pinSymp->findIdFlat(nodep->name()) : nullptr;
+            const VSymEnt* const typep
+                = paramp && VN_IS(paramp->nodep(), ParamTypeDType)
+                      ? findIdFallbackSkipMemberDType(m_curSymp, refp->name())
+                      : nullptr;
+            if (typep && isTypeDecl(typep->nodep())
+                && !isTypeDecl(m_curSymp->findIdFallback(refp->name())->nodep())) {
+                refp->replaceWith(new AstRefDType{refp->fileline(), refp->name()});
+                VL_DO_DANGLING(pushDeletep(refp), refp);
+            }
+        }
+        {
+            VL_RESTORER(m_pinp);
+            m_pinp = nodep;
+            if (m_statep->existsNodeSym(nodep)) {  // Defparam value, see LinkDotParamVisitor
+                symIterateChildren(nodep, m_statep->getNodeSym(nodep));
+                if (AstNode* const refp = defParamModuleRefp(nodep->exprp())) {
+                    refp->v3warn(E_UNSUPPORTED, "Unsupported: defparam value using "
+                                                    << refp->prettyNameQ()
+                                                    << " of a module, for an instance not"
+                                                       " under the defparam");
+                    VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
+                    return;
+                }
+            } else {
+                iterateChildren(nodep);
+            }
+        }
         if (!nodep->modVarp()) {
             UASSERT_OBJ(m_pinSymp, nodep, "Pin not under instance?");
             VSymEnt* const foundp = m_pinSymp->findIdFlat(nodep->name());
@@ -4210,7 +4470,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     // Primitive parameter is really a delay2 we can just ignore
                     VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
                     return;
-                } else if (nodep->param() && !nodep->exprp() && !nodep->svDotName()) {
+                } else if (nodep->param() && !nodep->exprp() && !nodep->svDotName()
+                           && nodep->paramPath().empty()) {
                     // Placeholder pin the parser makes for an empty '#()', to signal
                     // the user did type the '#()'. No further use, deleting.
                     VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
@@ -4271,6 +4532,23 @@ class LinkDotResolveVisitor final : public VNVisitor {
             markAndCheckPinDup(nodep, foundp->nodep(), whatp);
         }
         // Early return() above when deleted
+    }
+
+    // Return a reference in a defparam's value to a declaration in a module, maybe in a class
+    // there. V3Param can't give the value of each instance of the module, when the instance the
+    // defparam sets is not under it, as V3Param specializes that instance first
+    static AstNode* defParamModuleRefp(AstNode* exprp) {
+        AstNode* resultp = nullptr;
+        exprp->foreach([&](AstNode* refp) {
+            refp->foreachLink([&](AstNode** linkpp, const char*) {
+                const AstNodeModule* modp = V3LinkDotIfaceCapture::findOwnerModule(*linkpp);
+                while (VN_IS(modp, Class)) {
+                    modp = V3LinkDotIfaceCapture::findOwnerModule(modp->aboveLoopp());
+                }
+                if (modp && !VN_IS(modp, Package)) resultp = refp;
+            });
+        });
+        return resultp;
     }
 
     static bool isDotThisReference(const AstDot* nodep) {
@@ -4631,14 +4909,21 @@ class LinkDotResolveVisitor final : public VNVisitor {
             VSymEnt* foundp;
             string baddot;
             VSymEnt* okSymp = nullptr;
+            VSymEnt* lookupSymp = m_ds.m_dotSymp;
             // Restricted 'with (id_list)': only id_list names bind into target class.
             if (m_randSymp
                 && (!m_currentWithp || m_currentWithp->nameResolvesToTarget(nodep->name()))) {
                 foundp = m_randSymp->findIdFlat(nodep->name());
+                if (foundp && m_currentWithp && m_currentWithp->restricted()) {
+                    m_restrictedNamesUsed.insert(nodep->name());
+                }
+                if (foundp && m_currentWithp && first && !isObjectMember(foundp->nodep())) {
+                    // Parameter, type or enum item of the target class: not read through the
+                    // object, so look it up as usual, but starting in that class
+                    lookupSymp = m_randSymp;
+                    foundp = nullptr;
+                }
                 if (foundp) {
-                    if (m_currentWithp && m_currentWithp->restricted()) {
-                        m_restrictedNamesUsed.insert(nodep->name());
-                    }
                     if (!start) m_ds.m_dotPos = DP_MEMBER;
                     if (!m_currentWithp) {
                         UASSERT_OBJ(m_randMethodCallp, nodep, "Expected to be under randomize()");
@@ -4665,12 +4950,22 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 }
             }
             if (allowScope) {
-                foundp = m_statep->findDotted(nodep->fileline(), m_ds.m_dotSymp, nodep->name(),
-                                              baddot, okSymp, first);  // Maybe nullptr
+                foundp = m_statep->findDotted(nodep->fileline(), lookupSymp, nodep->name(), baddot,
+                                              okSymp, first);  // Maybe nullptr
             } else if (first) {
-                foundp = m_ds.m_dotSymp->findIdFallback(nodep->name());
+                foundp = lookupSymp->findIdFallback(nodep->name());
             } else {
-                foundp = m_ds.m_dotSymp->findIdFlat(nodep->name());
+                foundp = lookupSymp->findIdFlatOrShadowed(nodep->name());
+            }
+            // In a generate block, an implicit net is local to the block, even if an enclosing
+            // scope declares the name later (IEEE 1800-2023 6.10)
+            const AstVar* const laterVarp = foundp && !m_ds.m_dotp && inGenBlockScope()
+                                                ? VN_CAST(foundp->nodep(), Var)
+                                                : nullptr;
+            if (laterVarp && !laterVarp->isParam() && m_statep->implicitOk(m_modp, nodep->name())
+                && m_curSymp->isEnclosedBy(foundp->parentp(), m_modSymp)
+                && nodep->fileline()->tokenNum() < laterVarp->fileline()->tokenNum()) {
+                foundp = nullptr;
             }
             if (!foundp && m_ds.m_dotp && isDotThisReference(m_ds.m_dotp)) {
                 const AstClass* const classp = VN_CAST(m_ds.m_dotSymp->nodep(), Class);
@@ -4729,14 +5024,19 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     ok = true;
                     m_ds.m_dotText = VString::dot(m_ds.m_dotText, ".", nodep->name());
                     m_ds.m_dotSymp = foundp;
+                    m_ds.m_dotIfaceVarp = nullptr;
                     m_ds.m_dotPos = DP_SCOPE;
                     if (m_ds.m_disablep && VN_IS(foundp->nodep(), NodeBlock)) {
                         // Possibly it is not the final link. If we are under dot and not in its
                         // last component, `targetp()` field will be overwritten by next components
                         m_ds.m_disablep->targetp(foundp->nodep());
                     }
-                    if (VN_IS(foundp->nodep(), GenBlock)) {
+                    if (const AstGenBlock* const blkp = VN_CAST(foundp->nodep(), GenBlock)) {
                         m_ds.m_genBlk = true;
+                        // A generate-case block's parent is the GenCaseItem, not the GenCase
+                        if (VN_IS(blkp->backp(), GenIf) || VN_IS(blkp->backp(), GenCaseItem)) {
+                            m_ds.m_genIfBlk = true;
+                        }
                         if (m_ds.m_disablep) {
                             m_ds.m_disablep->v3warn(
                                 E_UNSUPPORTED,
@@ -4762,8 +5062,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                         UINFO(9, indent() << " cell -> iface varref " << foundp->nodep());
                         AstNodeExpr* newp;
                         if (m_ds.m_dotText != "") {
-                            newp = new AstVarXRef{nodep->fileline(), ifaceRefVarp, m_ds.m_dotText,
-                                                  VAccess::READ};
+                            newp = newIfaceXRef(nodep->fileline(), ifaceRefVarp, m_ds.m_dotText);
                             if (m_ds.m_unresolvedCell && m_ds.m_unlinkedScopep) {
                                 newp = new AstUnlinkedRef{nodep->fileline(), newp, newp->name(),
                                                           m_ds.m_unlinkedScopep->unlinkFrBack()};
@@ -4829,8 +5128,10 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     // If modport specified, use modport symbol table for lookup of virtual ports
                     if (ifacerefp->modportp() && m_statep->existsNodeSym(ifacerefp->modportp())) {
                         m_ds.m_dotSymp = m_statep->getNodeSym(ifacerefp->modportp());
+                        m_ds.m_dotIfaceVarp = nullptr;
                     } else {
                         m_ds.m_dotSymp = m_statep->getNodeSym(ifacerefp->ifaceViaCellp());
+                        m_ds.m_dotIfaceVarp = varp;
                     }
                     m_ds.m_dotPos = DP_SCOPE;
                     ok = true;
@@ -4858,9 +5159,12 @@ class LinkDotResolveVisitor final : public VNVisitor {
                         if (m_ds.m_unresolvedCell && m_ds.m_unlinkedScopep) {
                             const string dotted = refp->dotted();
                             const size_t pos = dotted.find("__BRA__??__KET__");
-                            // Arrays of interfaces all have the same parameters
+                            // Arrays of interfaces all have the same parameters, so the
+                            // index is not needed. Each generate block of a loop has its
+                            // own, so the index must stay
                             if (pos != string::npos && varp->isParam()
-                                && VN_IS(m_ds.m_unlinkedScopep, CellArrayRef)) {
+                                && VN_IS(m_ds.m_unlinkedScopep, CellArrayRef)
+                                && !VN_IS(m_ds.m_dotSymp->nodep(), GenBlock)) {
                                 refp->dotted(dotted.substr(0, pos));
                                 newp = refp;
                             } else {
@@ -4874,21 +5178,22 @@ class LinkDotResolveVisitor final : public VNVisitor {
                             newp = refp;
                         }
                     } else {
-                        if (staticAccess && !varp->lifetime().isStatic() && !varp->isParam()) {
+                        if (staticAccess && !varp->lifetime().isStatic()) {
                             // TODO bug4077
                             // nodep->v3error("Static access to non-static member variable "
                             //                << varp->prettyNameQ() << endl);
                         }
                         // A bind's references are written outside the module they resolve in
-                        if (varp->isParam() && start && !foundp->imported()
-                            && !VN_IS(m_modp, Class)
+                        if (start && !foundp->imported() && !VN_IS(m_modp, Class)
                             && nodep->fileline()->tokenNum() > m_modp->fileline()->tokenNum()
                             && nodep->fileline()->tokenNum() < varp->fileline()->tokenNum()) {
                             nodep->v3warn(
                                 USEBEFOREDECL,
-                                "Reference to parameter "
+                                "Reference to "
+                                    << (varp->isParam() ? "parameter " : "signal ")
                                     << nodep->prettyNameQ()
-                                    << " before its declaration (IEEE 1800-2023 6.20.1)\n"
+                                    << " before its declaration (IEEE 1800-2023 "
+                                    << (varp->isParam() ? "6.20.1" : "6.5") << ")\n"
                                     << nodep->warnMore()
                                     << "... Suggest move the declaration before the reference\n"
                                     << nodep->warnContextPrimary() << '\n'
@@ -4914,35 +5219,29 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 UINFO(9,
                       indent() << "dotSymp " << m_ds.m_dotSymp << " " << m_ds.m_dotSymp->nodep());
                 // Iface was the previously dotted component
-                if (!m_ds.m_dotSymp || !VN_IS(m_ds.m_dotSymp->nodep(), Cell)
-                    || !VN_AS(m_ds.m_dotSymp->nodep(), Cell)->modp()
-                    || !VN_IS(VN_AS(m_ds.m_dotSymp->nodep(), Cell)->modp(), Iface)) {
+                AstVar* const ifaceRefVarp = resolveModportIfaceVarp(nodep);
+                if (!ifaceRefVarp) {
                     nodep->v3error("Modport not referenced as <interface>."
                                    << modportp->prettyNameQ());
-                } else if (!VN_AS(m_ds.m_dotSymp->nodep(), Cell)->modp()
-                           || !VN_IS(VN_AS(m_ds.m_dotSymp->nodep(), Cell)->modp(), Iface)) {
-                    nodep->v3error("Modport not referenced from underneath an interface: "
-                                   << modportp->prettyNameQ());
                 } else {
-                    AstCell* const cellp = VN_AS(m_ds.m_dotSymp->nodep(), Cell);
-                    UASSERT_OBJ(cellp, nodep, "Modport not referenced from an instance");
-                    VSymEnt* const cellEntp = m_statep->getNodeSym(cellp);
-                    UASSERT_OBJ(cellEntp, nodep, "No interface sym entry");
-                    VSymEnt* const parentEntp
-                        = cellEntp->parentp();  // Container of the var; probably a
-                                                // module or generate begin
-                    // We drop __BRA__??__KET__ as cells don't have that naming yet
-                    AstVar* const ifaceRefVarp
-                        = findIfaceTopVarp(nodep, parentEntp, cellp->name());
-                    //
+                    // Nested cell (e.g. 'o.l.mp'): reference ifaceRefVarp via the prefix
+                    // Modports only legal under `interface` so can just look back one dot
+                    const size_t cellPos = m_ds.m_dotText.rfind('.');
+                    const string cellScope
+                        = cellPos == string::npos ? "" : m_ds.m_dotText.substr(0, cellPos);
                     ok = true;
                     m_ds.m_dotText = VString::dot(m_ds.m_dotText, ".", nodep->name());
                     m_ds.m_dotSymp = foundp;
+                    m_ds.m_dotIfaceVarp = nullptr;
                     m_ds.m_dotPos = DP_SCOPE;
                     UINFO(9, indent() << "modport -> iface varref " << foundp->nodep());
                     // We lose the modport name here, so we cannot detect mismatched modports.
-                    AstNodeExpr* newp
-                        = new AstVarRef{nodep->fileline(), ifaceRefVarp, VAccess::READ};
+                    AstNodeExpr* newp;
+                    if (cellScope.empty()) {
+                        newp = new AstVarRef{nodep->fileline(), ifaceRefVarp, VAccess::READ};
+                    } else {
+                        newp = newIfaceXRef(nodep->fileline(), ifaceRefVarp, cellScope);
+                    }
 
                     AstCellArrayRef* const cellarrayrefp
                         = VN_CAST(m_ds.m_unlinkedScopep, CellArrayRef);
@@ -4953,11 +5252,19 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     // V3Param then resolves its array index.
                     if (cellarrayrefp && lastStates.m_dotPos == DP_FINAL) {
                         UINFO(9, indent() << "Array modport to SelBit " << cellarrayrefp);
-                        newp = new AstSelBit{cellarrayrefp->fileline(), newp,
-                                             cellarrayrefp->selp()->unlinkFrBack()};
-                        newp->user3(true);  // Don't process again
+                        while (AstNodeExpr* const selp = cellarrayrefp->selp()) {
+                            newp = new AstSelBit{cellarrayrefp->fileline(), newp,
+                                                 selp->unlinkFrBack()};
+                            newp->user3(true);  // Don't process again
+                        }
                         VL_DO_DANGLING(pushDeletep(cellarrayrefp->unlinkFrBack()), cellarrayrefp);
                         m_ds.m_unlinkedScopep = nullptr;
+                    } else if (m_ds.m_unresolvedCell && m_ds.m_unlinkedScopep
+                               && lastStates.m_dotPos == DP_FINAL) {
+                        newp = new AstUnlinkedRef{nodep->fileline(), newp, newp->name(),
+                                                  m_ds.m_unlinkedScopep->unlinkFrBack()};
+                        m_ds.m_unlinkedScopep = nullptr;
+                        m_ds.m_unresolvedCell = false;
                     }
                     nodep->replaceWith(newp);
                     VL_DO_DANGLING(pushDeletep(nodep), nodep);
@@ -5355,7 +5662,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     }
                     baddot = nodep->name();
                 } else {
-                    foundp = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, true);
+                    foundp = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, true, true);
                 }
                 if (m_inSens && foundp) {
                     if (AstClocking* const clockingp = sensClockingp(foundp->nodep())) {
@@ -5379,7 +5686,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 }
             } else {
                 VSymEnt* const foundp
-                    = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, true);
+                    = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, true, true);
                 AstVarScope* vscp = foundp ? VN_CAST(foundp->nodep(), VarScope) : nullptr;
                 // Handle modport expression virtual ports
                 if (!vscp) vscp = findVirtualPortVarScope(dotSymp, nodep->name());
@@ -5437,7 +5744,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 = findDottedRefSymp(nodep, m_curSymp, nodep->dotted(), baddot, okSymp);
             if (!dotSymp) return;
             VSymEnt* const foundp
-                = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, true);
+                = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, true, true);
             AstEnumItem* const itemp = foundp ? VN_CAST(foundp->nodep(), EnumItem) : nullptr;
             if (!itemp) {
                 nodep->v3error("Enum item " << nodep->prettyNameQ() << " not found in "
@@ -5496,25 +5803,29 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 }
                 if (fromDtp) {
                     const AstNodeDType* const resolvedDtp = fromDtp->skipRefOrNullp();
-                    // Inherited type references may remain unresolved until after V3Param.
+                    // Type references may remain unresolved in the primary pass
                     if (m_statep->forPrimary()
-                        && (isParamedClassRefDType(fromDtp)
-                            || (m_insideClassExtParam && !resolvedDtp))) {
+                        && (isParamedClassRefDType(fromDtp) || !resolvedDtp)) {
                         m_ds.m_unresolvedClass = true;
                     } else {
                         const AstClassRefDType* const classDtp
                             = VN_CAST(resolvedDtp, ClassRefDType);
-                        if (!classDtp)
+                        if (!classDtp) {
                             nodep->v3error("'randomize() with' on a non-class-instance "
                                            << fromDtp->prettyNameQ());
-                        else if (m_statep->forPrimary()
-                                 && m_extendsParam.count(classDtp->classp())) {
-                            // Inherited members are unavailable until the base class is
-                            // specialized. Defer lookup rather than incorrectly binding names in
-                            // the caller.
-                            m_ds.m_unresolvedClass = true;
                         } else {
-                            m_randSymp = m_statep->getNodeSym(classDtp->classp());
+                            // Import inherited members in case the class was not visited yet.
+                            // This also records whether it has a parameterized base class.
+                            classExtendImport(classDtp->classp());
+                            if (m_statep->forPrimary()
+                                && m_extendsParam.count(classDtp->classp())) {
+                                // Inherited members are unavailable until the base class is
+                                // specialized. Defer lookup rather than incorrectly binding
+                                // names in the caller.
+                                m_ds.m_unresolvedClass = true;
+                            } else {
+                                m_randSymp = m_statep->getNodeSym(classDtp->classp());
+                            }
                         }
                     }
                 }
@@ -5561,7 +5872,25 @@ class LinkDotResolveVisitor final : public VNVisitor {
         if (m_ds.m_dotPos != DP_MEMBER || nodep->name() != "randomize") {
             // Visit arguments at the beginning.
             // They may be visitted even if the current node can't be linked now.
-            symIterateChildren(nodep, m_curSymp);
+            const bool thisRandWith = nodep->name() == "randomize" && nodep->withp()
+                                      && VN_IS(m_modp, Class)
+                                      && !VN_IS(nodep->classOrPackagep(), Package)  // std::
+                                      && (!m_ds.m_dotp || isDotThisReference(m_ds.m_dotp));
+            VL_RESTORER_COPY(m_ds);
+            VL_RESTORER(m_randSymp);
+            m_ds.init(m_curSymp);
+            // Only the with section should be visited with m_randSymp set
+            iterateAndNextNull(nodep->argsp());
+            iterateNull(nodep->scopeNamep());
+            if (thisRandWith) {
+                // Inherited members of a parameterized base are only visible post-V3Param
+                if (m_statep->forPrimary() && m_insideClassExtParam) {
+                    m_ds.m_unresolvedClass = true;
+                } else {
+                    m_randSymp = m_statep->getNodeSym(m_modp);
+                }
+            }
+            iterateNull(nodep->withp());
         }
 
         if (m_ds.m_super) {
@@ -5612,18 +5941,11 @@ class LinkDotResolveVisitor final : public VNVisitor {
             m_ds.m_dotPos = DP_MEMBER;
         } else if (m_ds.m_dotp && m_ds.m_dotPos == DP_FINAL) {
             nodep->dotted(m_ds.m_dotText);  // Maybe ""
-            // Only flag FTaskRefs under generate-if/case blocks that may be
+            // Only flag FTaskRefs through generate-if/case blocks that may be
             // pruned.  GenFor and plain begin-blocks won't be pruned by V3Param.
-            // A generate-case block's parent is the GenCaseItem, not the GenCase.
             // VarXRef uses the broader m_genBlk flag (set for all GenBlocks)
             // because genfor unrolling also removes variables.
-            if (m_ds.m_genBlk && m_ds.m_dotSymp) {
-                const AstNode* const blkp = m_ds.m_dotSymp->nodep();
-                if (VN_IS(blkp, GenBlock)
-                    && (VN_IS(blkp->backp(), GenIf) || VN_IS(blkp->backp(), GenCaseItem))) {
-                    nodep->containsGenBlock(true);
-                }
-            }
+            if (m_ds.m_genIfBlk) nodep->containsGenBlock(true);
         } else if (m_ds.m_dotp && m_ds.m_dotPos == DP_MEMBER) {
             // Found a Var, everything following is method call.
             // {scope}.{var}.HERE {method} ( ARGS )
@@ -5716,7 +6038,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                 return;
             }
             VSymEnt* const foundp
-                = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, first);
+                = m_statep->findSymPrefixed(dotSymp, nodep->name(), baddot, first, !first);
             AstNodeFTask* const taskp = foundp ? VN_CAST(foundp->nodep(), NodeFTask) : nullptr;
             AstNodeModule* const taskModulep = foundp ? foundp->classOrPackagep() : nullptr;
             // Ignore deferring linking of functions inside params of classes extending
@@ -5731,7 +6053,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     // it's extended class symbols.
                     return;
                 }
-                if (AstClass* const targetClassp = VN_CAST(dotSymp->nodep(), Class)) {
+                if (AstClass* const targetClassp
+                    = dotSymp ? VN_CAST(dotSymp->nodep(), Class) : nullptr) {
                     if (m_extendsParam.count(targetClassp)) {
                         // Target class has parameterized extends not yet resolved.
                         // Its inherited symbols (e.g. static functions from the base class)
@@ -5861,9 +6184,18 @@ class LinkDotResolveVisitor final : public VNVisitor {
             }
         }
     }
+    // A dotted reference ending in an interface array select denotes the element, so the
+    // path is already resolved and need not wait for V3Param
+    static bool isIfaceElemSelect(const AstSelBit* nodep) {
+        const AstNodeExpr* fromp = nodep->fromp();
+        while (const AstSelBit* const selp = VN_CAST(fromp, SelBit)) fromp = selp->fromp();
+        const AstVarXRef* const xrefp = VN_CAST(fromp, VarXRef);
+        return xrefp && xrefp->varp() && xrefp->varp()->isIfaceRef();
+    }
     void visit(AstSelBit* nodep) override {
         if (nodep->user3SetOnce()) return;
         LINKDOT_VISIT_START();
+        const bool dotFinal = m_ds.m_dotPos == DP_FINAL;
         iterateAndNextNull(nodep->fromp());
         if (m_ds.m_unresolvedClass) {
             UASSERT_OBJ(m_ds.m_dotPos != DP_SCOPE && m_ds.m_dotPos != DP_FIRST, nodep,
@@ -5883,7 +6215,8 @@ class LinkDotResolveVisitor final : public VNVisitor {
         // Pass dot state down to only fromp()
         iterateAndNextNull(nodep->fromp());
         symIterateNull(nodep->bitp(), m_curSymp);
-        if (m_ds.m_unresolvedCell && (m_ds.m_dotPos == DP_SCOPE || m_ds.m_dotPos == DP_FIRST)) {
+        if (m_ds.m_unresolvedCell && (m_ds.m_dotPos == DP_SCOPE || m_ds.m_dotPos == DP_FIRST)
+            && !(dotFinal && isIfaceElemSelect(nodep))) {
             AstNodeExpr* const exprp = nodep->bitp()->unlinkFrBack();
             if (AstCellArrayRef* const fromArrRefp = VN_CAST(nodep->fromp(), CellArrayRef)) {
                 // Multi-dim iface array access: append this select to the existing chain
@@ -5948,9 +6281,11 @@ class LinkDotResolveVisitor final : public VNVisitor {
         checkNoDot(nodep);
         {
             VL_RESTORER(m_curSymp);
+            VL_RESTORER(m_genBlockp);
             VL_RESTORER_COPY(m_ds);
             if (nodep->name() != "") {
                 m_ds.m_dotSymp = m_curSymp = m_statep->getNodeSym(nodep);
+                m_genBlockp = nodep;
                 UINFO(5, indent() << "cur=se" << cvtToHex(m_curSymp));
             }
             iterateChildren(nodep);
@@ -6249,12 +6584,12 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     iterate(nodep->childDTypep());
                 } else {
                     nodep->v3warn(E_UNSUPPORTED,
-                                  "Unsupported: " << foundp->nodep()->prettyTypeName()
+                                  "Unsupported: " << foundp->nodep()->prettyTypeNameQ()
                                                   << " in 'class extends'");
                     return;
                 }
             } else {
-                nodep->v3warn(E_UNSUPPORTED, "Unsupported: " << foundp->nodep()->prettyTypeName()
+                nodep->v3warn(E_UNSUPPORTED, "Unsupported: " << foundp->nodep()->prettyTypeNameQ()
                                                              << " in 'class extends'");
                 return;
             }
@@ -6569,7 +6904,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                     // Likely impossible, as error thrown earlier
                     cpackagerefp->v3error(  // LCOV_EXCL_LINE
                         "'::' expected to reference a class/package but referenced '"
-                        << (nodep->classOrPackagep() ? nodep->classOrPackagep()->prettyTypeName()
+                        << (nodep->classOrPackagep() ? nodep->classOrPackagep()->prettyTypeNameQ()
                                                      : "<unresolved-object>")
                         << "'\n"
                         << cpackagerefp->warnMore() + "... Suggest '.' instead of '::'");
@@ -6668,7 +7003,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
                         UINFO(1, "Found sym node: " << foundp->nodep());
                         nodep->v3error("Expecting a data type: "
                                        << nodep->prettyNameQ()
-                                       << ", found: " << foundp->nodep()->prettyTypeName());
+                                       << ", found: " << foundp->nodep()->prettyTypeNameQ());
                     } else {
                         nodep->v3error("Can't find typedef/interface: " << nodep->prettyNameQ());
                     }
@@ -6735,7 +7070,7 @@ class LinkDotResolveVisitor final : public VNVisitor {
             } else if (!VN_IS(nodep->targetRefp(), ParseRef)) {
                 // If it is a ParseRef, either it couldn't be linked or it is linked to a block
                 nodep->v3warn(E_UNSUPPORTED, "Node of type "
-                                                 << nodep->targetRefp()->prettyTypeName()
+                                                 << nodep->targetRefp()->prettyTypeNameQ()
                                                  << " referenced by disable");
                 VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
                 return;
@@ -6897,6 +7232,7 @@ void V3LinkDot::linkDotGuts(AstNetlist* rootp, VLinkDotStep step) {
 
     { LinkDotFindIfaceVisitor{rootp, &state}; }
     dumpSubstep("prelinkdot-findiface");
+    state.linkShadowed();
 
     if (step == LDS_SCOPED) {
         // Well after the initial link when we're ready to operate on the flat design,

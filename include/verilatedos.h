@@ -32,6 +32,10 @@
 #ifndef VERILATOR_VERILATEDOS_H_
 #define VERILATOR_VERILATEDOS_H_
 
+//=========================================================================
+// Placeholder source location used when compiling with --protect-ids.
+#define VL_UNKNOWN_FILENAME "<unknown>"
+
 // Current clang-format versions botch #ifdef inclusion, so
 // clang-format off
 //=========================================================================
@@ -48,7 +52,6 @@
 # define VL_ATTR_NOINLINE __attribute__((noinline))
 # define VL_ATTR_COLD __attribute__((cold))
 # define VL_ATTR_HOT __attribute__((hot))
-# define VL_ATTR_NORETURN __attribute__((noreturn))
 // clang and gcc-8.0+ support no_sanitize("string") style attribute
 # if defined(__clang__) || (__GNUC__ >= 8)
 #  define VL_ATTR_NO_SANITIZE_ALIGN __attribute__((no_sanitize("alignment")))
@@ -174,9 +177,6 @@
 #ifndef VL_ATTR_HOT
 # define VL_ATTR_HOT  ///< Attribute that function is highly executed
 #endif
-#ifndef VL_ATTR_NORETURN
-# define VL_ATTR_NORETURN  ///< Attribute that function does not ever return
-#endif
 #ifndef VL_ATTR_NO_SANITIZE_ALIGN
 # define VL_ATTR_NO_SANITIZE_ALIGN  ///< Attribute that function contains intended unaligned access
 #endif
@@ -224,6 +224,22 @@
 #define VL_MT_DISABLED \
     VL_CLANG_ATTR(annotate("MT_DISABLED")) \
     VL_EXCLUDES(VlOs::MtScopeMutex::s_haveThreadScope)
+// Bit builtins, using the CUDA intrinsics when compiling CUDA device code
+#if defined(__CUDA_ARCH__)
+# define VL_BUILTIN_PARITYL(x) (__popcll(static_cast<unsigned long long>(x)) & 1)
+# define VL_BUILTIN_PARITYLL(x) (__popcll(static_cast<unsigned long long>(x)) & 1)
+# define VL_BUILTIN_POPCOUNT(x) __popc(static_cast<unsigned int>(x))
+# define VL_BUILTIN_POPCOUNTLL(x) __popcll(static_cast<unsigned long long>(x))
+# define VL_BUILTIN_CLZ(x) __clz(static_cast<int>(x))
+# define VL_BUILTIN_CLZLL(x) __clzll(static_cast<long long>(x))
+#else
+# define VL_BUILTIN_PARITYL(x) __builtin_parityl(x)
+# define VL_BUILTIN_PARITYLL(x) __builtin_parityll(x)
+# define VL_BUILTIN_POPCOUNT(x) __builtin_popcount(x)
+# define VL_BUILTIN_POPCOUNTLL(x) __builtin_popcountll(x)
+# define VL_BUILTIN_CLZ(x) __builtin_clz(x)
+# define VL_BUILTIN_CLZLL(x) __builtin_clzll(x)
+#endif
 // Comment tag that function is threadsafe
 #define VL_MT_SAFE VL_CLANG_ATTR(annotate("MT_SAFE"))
 // Comment tag that function is pretending to be threadsafe due to very special usage

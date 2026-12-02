@@ -31,6 +31,7 @@ public:
     AstCase* m_caseAttrp = nullptr;  // Current case statement for attribute adding
     AstNodeDType* m_varDTypep = nullptr;  // Pointer to data type for next signal declaration
     AstNodeDType* m_memDTypep = nullptr;  // Pointer to data type for next member declaration
+    AstNodeUOrStructDType* m_memParentp = nullptr;  // Struct/union of next member declaration
     VRandAttr m_memRand;  // 'rand'/'randc' qualifier for next member declaration
     AstDelay* m_netDelayp = nullptr;  // Pointer to delay for next signal declaration
     AstStrengthSpec* m_netStrengthp = nullptr;  // Pointer to strength for next net declaration
@@ -77,10 +78,13 @@ public:
     AstRange* scrubRange(AstNodeRange* nrangep) VL_MT_DISABLED;
     AstRange* scrubRangeMulti(AstNodeRange* nrangep) VL_MT_DISABLED;
     AstNodePreSel* scrubSel(AstNodeExpr* fromp, AstNodePreSel* selp) VL_MT_DISABLED;
+    AstWithParse* scrubWithParse(AstNodeExpr* funcrefp, AstWithParse* withParsep) VL_MT_DISABLED;
     AstNodeDType* createArray(AstNodeDType* basep, AstNodeRange* nrangep,
                               bool isPacked) VL_MT_DISABLED;
     AstVar* createVariable(FileLine* fileline, const string& name, AstNodeRange* arrayp,
                            AstAttrOf* attrsp) VL_MT_DISABLED;
+    void addMember(FileLine* fileline, const string& name, AstNodeRange* arrayp,
+                   AstNode* valuep) VL_MT_DISABLED;
     AstAssignW* createSupplyExpr(FileLine* fileline, const string& name, int value) VL_MT_DISABLED;
     std::string textQuoted(FileLine* fileline, const std::string& text) {
         return singletonp()->unquoteString(fileline, text);
@@ -149,6 +153,15 @@ public:
         }
         VL_DO_DANGLING(sizep->deleteTree(), sizep);
         return true;
+    }
+    // Report a default bin declared 'ignore_bins', or a default sequence one, which is not allowed
+    static void coverBinIgnoredDefault(FileLine* fl, const string& name) {
+        fl->v3error("Default bin " << AstNode::prettyNameQ(name)
+                                   << " is declared 'ignore_bins', but a default bin cannot be "
+                                      "explicitly ignored (IEEE 1800-2023 19.5).\n"
+                                   << fl->warnMore()
+                                   << "... Suggest removing it, as values in no bins do not "
+                                      "affect coverage");
     }
     AstNodeExpr* createGatePin(AstNodeExpr* exprp) {
         AstRange* const rangep = m_gateRangep;

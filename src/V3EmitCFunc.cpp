@@ -110,7 +110,7 @@ void EmitCFunc::emitOpName(AstNode* nodep, const string& format, AstNode* lhsp, 
             case 'P':
                 if (nodep->isWide() && !usesQueue) {
                     UASSERT_OBJ(m_wideTempRefp, nodep,
-                                "Wide op " << nodep->prettyTypeName()
+                                "Wide op " << nodep->prettyTypeNameQ()
                                            << " w/ no temp, perhaps missing op in V3EmitC?");
                     commaOut();
                     putOut();
@@ -241,9 +241,20 @@ bool EmitCFunc::displayEmitHeader(AstNode* nodep) {
 void EmitCFunc::displayNode(AstNode* nodep, AstSFormatF* fmtp,  // fmtp is nullptr for AstScan
                             const string& vformat, AstNode* exprsp, bool isScan) {
     // Check format, if it exists
-    const bool exprFormat = fmtp && fmtp->exprFormat();
-    bool needsScope = exprFormat;
-    bool needsTimescale = exprFormat;
+    AstNode* formatp = nullptr;  // Runtime format expression
+    if (fmtp && fmtp->exprFormat()) {
+        UASSERT_OBJ(exprsp, nodep, "Missing format expression");
+        formatp = exprsp;
+        exprsp = exprsp->nextp();
+    } else if (const AstFScanF* const scanp = VN_CAST(nodep, FScanF)) {
+        formatp = scanp->formatp();
+    } else if (const AstSScanF* const scanp = VN_CAST(nodep, SScanF)) {
+        formatp = scanp->formatp();
+    }
+    const bool exprFormat = formatp != nullptr;
+    // Scans have no %m, and only $sscanf knows its time unit
+    bool needsScope = fmtp && exprFormat;
+    bool needsTimescale = exprFormat && (!isScan || VN_IS(nodep, SScanF));
     int formatArgs = 0;
     if (!exprFormat) {
         // Check display and argument count to head-off later runtime issues
@@ -284,16 +295,13 @@ void EmitCFunc::displayNode(AstNode* nodep, AstSFormatF* fmtp,  // fmtp is nullp
     const bool isStmt = displayEmitHeader(nodep);
 
     if (exprFormat) {
-        UASSERT_OBJ(exprsp, nodep, "Missing format expression");
-        iterateConst(exprsp);
-        emitDatap(exprsp);
-        exprsp = exprsp->nextp();
+        iterateConst(formatp);
+        emitDatap(formatp);
     } else {
         ofp()->putsQuoted(vformat);
     }
 
-    int exprArgs = 0;
-    for (AstNode* argp = exprsp; argp; argp = argp->nextp()) ++exprArgs;
+    const int exprArgs = static_cast<int>(VNList<AstNode>{exprsp}.size());
     if (VL_UNCOVERABLE(!exprFormat && exprArgs != formatArgs)) {  // LCOV_EXCL_START
         // expectDisplay() checks this first, so probably internal error if found here
         nodep->v3error("Internal: Missing or extra arguments for $display-like format, "
@@ -304,7 +312,7 @@ void EmitCFunc::displayNode(AstNode* nodep, AstSFormatF* fmtp,  // fmtp is nullp
     int argc = 0;
     if (needsScope) ++argc;
     if (needsTimescale) ++argc;
-    for (AstNode* argp = exprsp; argp; argp = argp->nextp()) {
+    for (AstNode* const argp : VNList<AstNode>{exprsp}) {
         ++argc;
         const AstSFormatArg* const fargp = VN_CAST(argp, SFormatArg);
         if (fargp && fargp->formatAttr().isEnum()) ++argc;  // Additional name argument
@@ -345,7 +353,7 @@ void EmitCFunc::displayNode(AstNode* nodep, AstSFormatF* fmtp,  // fmtp is nullp
     }
 
     // Arguments
-    for (AstNode* argp = exprsp; argp; argp = argp->nextp()) {
+    for (AstNode* const argp : VNList<AstNode>{exprsp}) {
         ofp()->indentInc();
         ofp()->putbs("");
         AstSFormatArg* const fargp = VN_CAST(argp, SFormatArg);
@@ -433,8 +441,24 @@ void EmitCFunc::emitCvtPackStr(AstNode* nodep) {
     if (const AstConst* const constp = VN_CAST(nodep, Const)) {
         emitConstantString(constp);
     } else if (VN_IS(nodep->dtypep(), StreamDType)) {
-        putnbs(nodep, "VL_CVT_PACK_STR_ND(");
-        iterateAndNextConstNull(nodep);
+        const AstNodeStream* const streamp = VN_AS(nodep, NodeStream);
+        const AstNodeDType* const elemDtp
+            = streamp->lhsp()->dtypep()->skipRefp()->subDTypep()->skipRefp();
+        if (elemDtp->isIntegralOrPacked()) {
+            // A queue or dynamic array of packed elements, as V3Width packs fixed-size operands
+            putnbs(nodep, "VL_CVT_PACK_STR_NR(");
+            puts(cvtToStr(elemDtp->width()));
+            puts(", ");
+            puts(VN_IS(streamp, StreamL) ? cvtToStr(VN_AS(streamp->rhsp(), Const)->toUInt())
+                                         : "0");
+            puts(", ");
+            iterateAndNextConstNull(streamp->lhsp());
+        } else {
+            UASSERT_OBJ(elemDtp->isString() && VN_IS(streamp, StreamR), nodep,
+                        "Stream assigned to a string should be unsupported in V3Width");
+            putnbs(nodep, "VL_CVT_PACK_STR_ND(");
+            iterateAndNextConstNull(nodep);
+        }
         puts(")");
     } else {
         putnbs(nodep, "VL_CVT_PACK_STR_N");
@@ -645,7 +669,7 @@ string EmitCFunc::emitVarResetRecurse(const AstVar* varp, bool constructing,
             return out;
         }
     } else {  // LCOV_EXCL_BR_LINE
-        v3fatalSrc("Unknown node type in reset generator: " << varp->prettyTypeName());
+        v3fatalSrc("Unknown node type in reset generator: " << varp->prettyTypeNameQ());
     }
     return "";
 }
@@ -653,8 +677,13 @@ string EmitCFunc::emitVarResetRecurse(const AstVar* varp, bool constructing,
 void EmitCFunc::emitVarResetScopeHash() {
     if (VL_LIKELY(m_createdScopeHash)) { return; }
     if (m_classOrPackagep) {
-        m_classOrPackageHash
-            = std::to_string(VString::hashMurmur(m_classOrPackagep->name())) + "ULL";
+        // Hashed by the package name even if the class has no package, so adding a static
+        // member does not change the reset value
+        const std::string classPackageName
+            = VN_IS(m_classOrPackagep, Class)
+                  ? AstClassPackage::nameFromClass(m_classOrPackagep->name())
+                  : m_classOrPackagep->name();
+        m_classOrPackageHash = std::to_string(VString::hashMurmur(classPackageName)) + "ULL";
     } else {
         puts(string("const uint64_t __VscopeHash = VL_MURMUR64_HASH(")
              + (m_useSelfForThis ? "vlSelf" : "this") + "->vlNamep);\n");

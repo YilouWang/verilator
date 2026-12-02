@@ -135,6 +135,29 @@ List Of Warnings
    simulate correctly.
 
 
+.. option:: ALWNOWAIT
+
+   Warning that an `always @*` statement contains a timing control (a
+   delay, event control, or wait, possibly inside a called task). Verilator
+   deliberately requires an explicit sensitivity list for such a process:
+   it never waits on its inputs between activations, so it may loop
+   without advancing time, hanging the simulation or exhausting memory.
+
+   Faulty example:
+
+   .. include:: ../../docs/gen/ex_ALWNOWAIT_faulty.rst
+
+   Results in:
+
+   .. include:: ../../docs/gen/ex_ALWNOWAIT_msg.rst
+
+   To repair, use an explicit sensitivity list, e.g. `always @(a or b)`,
+   so the process waits for its inputs between activations.
+
+   Ignoring this warning will only suppress the lint check; the process
+   still never waits on its inputs.
+
+
 .. option:: ASCRANGE
 
    .. TODO better example
@@ -206,6 +229,11 @@ List Of Warnings
 
       input a;
       assign a = 1'b1;
+
+   This error is not reported when a continuous assignment or port
+   connection drives a net input port from outside its module or interface,
+   either through a hierarchical reference or from an instance inserted by
+   ``bind``.
 
    Ignoring this warning will only suppress the lint check; it will
    simulate correctly.
@@ -480,6 +508,9 @@ List Of Warnings
    Disabling this warning does not change execution, only suppresses the
    warning message.
 
+   Non-blocking assignments in an `always_latch` are reported as
+   :option:`LATCHDLY` instead.
+
    Faulty example:
 
    .. include:: ../../docs/gen/ex_COMBDLY_faulty.rst
@@ -497,10 +528,11 @@ List Of Warnings
    contains a non-blocking assignment ``<=``, or a non-blocking event trigger
    ``->>``. A DPI import declared with ``context`` is taken to call every DPI
    export. Unlike in the combinational logic block itself (see
-   :option:`COMBDLY`), Verilator cannot convert it to the blocking form, as the
-   function or task might also be called from elsewhere. A non-blocking
-   assignment in a function or task that is inlined becomes part of the
-   combinational logic block, so is reported as :option:`COMBDLY` instead.
+   :option:`COMBDLY` and :option:`LATCHDLY`), Verilator cannot convert it to
+   the blocking form, as the function or task might also be called from
+   elsewhere. A non-blocking assignment in an inlined function or task
+   becomes part of the calling block, so is reported as :option:`COMBDLY`
+   or :option:`LATCHDLY` instead.
 
    This error can be disabled. Disabling it is only safe if no non-blocking
    assignment executes at runtime through the reported call site. Otherwise the
@@ -1250,6 +1282,36 @@ List Of Warnings
    Ignoring this warning will only suppress the lint check; it will
    simulate correctly.
 
+.. option:: LATCHDLY
+
+   Warns that Verilator does not support a non-blocking assignment ``<=``,
+   or a non-blocking event trigger ``->>``, in an ``always_latch``, and will
+   execute it as blocking.
+
+   This is fine for a typical clock gate, whose latch opens on the opposite
+   clock edge from the flops it drives. It matters when a flop reads the
+   latch output on the same clock edge that opens the latch, for example a
+   latch register file read on the edge it is written: the flop may then get
+   the latch's new value instead of its old one.
+
+   Faulty example:
+
+   .. include:: ../../docs/gen/ex_LATCHDLY_faulty.rst
+
+   Results in:
+
+   .. include:: ../../docs/gen/ex_LATCHDLY_msg.rst
+
+   To repair, replace the ``always_latch`` with an ``always`` that lists
+   every signal the block reads:
+
+   .. code-block:: sv
+
+      always @(en or d) if (en) q <= d;
+
+   Ignoring this warning may make Verilator simulations differ from other
+   simulators.
+
 .. option:: LIFETIME
 
    Error when a variable is referenced in a process that can outlive the process
@@ -1376,6 +1438,10 @@ List Of Warnings
    ignores blocks with ``begin``/``end``, as the ``end`` visually indicates
    the earlier statement's end.
 
+   Verilator also warns when a statement follows an ``end`` that starts its
+   line, on that same line, and the following line is indented deeper, as
+   this suggests an ``else`` was intended between them.
+
    Ignoring this warning will only suppress the lint check; it will
    simulate correctly.
 
@@ -1388,6 +1454,17 @@ List Of Warnings
       if (something)
         statement_in_if;
         statement_not_in_if;  //<--- Warning
+
+   or
+
+   .. code-block:: sv
+      :linenos:
+      :emphasize-lines: 3
+
+      if (something) begin
+      end begin  //<--- Warning, was 'end' indented to be 'end else'?
+        statement;
+      end
 
    Results in:
 
@@ -1629,7 +1706,15 @@ List Of Warnings
    Warns when a non-standard language feature is used that has a standard
    equivalent, which might behave differently in corner cases. For example
    ``$psprintf`` system function is replaced by its standard equivalent
-   ``$sformatf``.
+   ``$sformatf``, and a C-style packed dimension ``[size]``, as accepted by
+   other simulators, by the ascending range ``[0:size-1]``. Likewise, a
+   keyed assignment pattern without the leading apostrophe, such as
+   ``{default: 0}`` as accepted by other simulators, is replaced by
+   ``'{default: 0}``.
+
+   Also warns when a DPI function returns a 4-state vector or a 2-state
+   vector wider than 32 bits, which IEEE 1800-2023 35.5.5 does not allow.
+   See :option:`import&32;"DPI-C"&32;function`.
 
    Ignoring this warning will only suppress the lint check; it will
    simulate correctly.
@@ -2068,6 +2153,9 @@ List Of Warnings
 
    Warns that a selection index will go out of bounds.
 
+   This also applies to constant selections of an outer packed-array dimension,
+   such as selecting ``[4]`` from ``logic [3:0][3:0] data``.
+
    Faulty example:
 
    .. code-block:: sv
@@ -2343,6 +2431,29 @@ List Of Warnings
    correctly.
 
 
+.. option:: TIMEPRECTRUNC
+
+   Warns that a time is not a multiple of the time precision, for example
+   using the time literal ``#1ps``, when the precision is 10ps. IEEE
+   requires delays be rounded to the time precision (IEEE 1800-2023
+   3.14.1), although most simulators use the unrounded value.
+
+   Ignoring this warning will result in the unrounded delay being used;
+   results may vary between simulators depending on the rounding versus
+   truncation behavior of that simulator.
+
+   Faulty example:
+
+   .. include:: ../../docs/gen/ex_TIMEPRECTRUNC_faulty.rst
+
+   Results in:
+
+   .. include:: ../../docs/gen/ex_TIMEPRECTRUNC_msg.rst
+
+   Recommend using a literal that is a multiple of the time precision, or a
+   finer time precision.
+
+
 .. option:: TIMESCALEMOD
 
    Warns that "\`timescale" is used in some but not all modules.
@@ -2559,6 +2670,11 @@ List Of Warnings
    An error that a construct might be legal according to IEEE but is not
    currently supported by Verilator.
 
+   This includes DPI imported task calls in ``always`` processes when any DPI
+   exported task can suspend, even if the imported task does not call that
+   export. Calls through other tasks are also affected, as are ``always_comb``,
+   ``always_latch``, and ``always_ff`` processes.
+
    A typical workaround is to rewrite the construct into a more common
    alternative language construct.
 
@@ -2646,9 +2762,10 @@ List Of Warnings
 
 .. option:: USEBEFOREDECL
 
-   Error that a parameter or localparam is referenced before its
-   declaration. IEEE 1800-2023 6.20.1 lets a parameter refer only to
-   earlier parameters, and some other tools reject such code.
+   Error that a parameter, localparam, net, or variable is referenced
+   before its declaration. IEEE 1800-2023 6.5 requires data to be declared
+   before it is used, and 6.20.1 lets a parameter refer only to earlier
+   parameters. Some other tools reject such code.
 
    Faulty example:
 
@@ -2661,7 +2778,8 @@ List Of Warnings
         localparam int N = 8;
       endmodule
 
-   To fix, move the declaration before the reference.
+   This applies to references anywhere in the scope, including inside
+   functions and tasks.  To fix, move the declaration before the reference.
 
    Ignoring this error will only suppress the lint check; it will simulate
    correctly.

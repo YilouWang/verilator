@@ -134,6 +134,7 @@ Feinberg
 Fekete
 Ferrandi
 Fiergolski
+Fila
 Filip
 Flachs
 Flavien
@@ -388,6 +389,7 @@ Plunkett
 Poikela
 Popolon
 Popov
+Povišer
 Prabhat
 Prabhu
 Prateek
@@ -422,6 +424,7 @@ Rolfe
 Rontionov
 Roodselaar
 Roshit
+Rtmd
 Ruelas
 Rufer
 Runtime
@@ -733,6 +736,7 @@ dehash
 demangling
 dep
 deparametrized
+deps
 deque
 der
 dereference
@@ -956,6 +960,7 @@ lubc
 lvalue
 lvalues
 lxt
+macOS
 macromodule
 makefile
 makefiles
@@ -1131,6 +1136,7 @@ rodata
 rolloverSize
 rr
 rst
+rtmd
 runnable
 runtime
 runtimes
@@ -1261,6 +1267,7 @@ unoptflat
 unoptimizable
 unparenthesized
 unroller
+unrounded
 unsatisfiable
 unselected
 unsized

@@ -14,7 +14,7 @@
 #include "verilated.h"
 #include "verilated_vpi.h"
 
-#include "Vt_vpi_put_value_array.h"
+#include VM_PREFIX_INCLUDE
 
 #endif
 
@@ -557,6 +557,21 @@ int mon_check_props(void) {
         PLI_INT32 indexp[1] = {0};
 
         vpi_put_value_array(object, 0, indexp, 4);
+        TEST_CHECK_ERROR(true);
+    }
+
+    {
+        // test null index
+        TestVpiHandle object = vpi_handle_by_name((PLI_BYTE8*)"test.write_words", NULL);
+        CHECK_RESULT_NZ(object);
+
+        int datap[4] = {0, 0, 0, 0};
+        s_vpi_arrayvalue arrayvalue;
+        arrayvalue.format = vpiIntVal;
+        arrayvalue.flags = 0;
+        arrayvalue.value.integers = datap;
+
+        vpi_put_value_array(object, &arrayvalue, 0, 4);
         TEST_CHECK_ERROR(true);
     }
 

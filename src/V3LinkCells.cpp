@@ -232,7 +232,9 @@ class LinkCellsVisitor final : public VNVisitor {
 
     // Below state needs to be preserved between each module call.
     AstNodeModule* m_modp = nullptr;  // Current module
+    AstPackage* m_pkgp = nullptr;  // Package being visited, which is or contains m_modp
     AstVar* m_varp = nullptr;  // Current variable
+    bool m_fromBind = false;  // Visiting cells inserted by a bind directive
     VSymGraph m_mods;  // Symbol table of all module names
     std::unordered_map<string, AstPackage*> m_packages;  // Packages table
     std::unordered_set<string> m_autoLoaded;  // Names already searched for on disk
@@ -406,7 +408,7 @@ class LinkCellsVisitor final : public VNVisitor {
     }
 
     void assignParamNumbers(AstPin* const firstPinp) {
-        for (AstPin* pinp = firstPinp; pinp; pinp = VN_AS(pinp->nextp(), Pin)) {
+        for (AstPin* const pinp : VNList<AstPin>{firstPinp}) {
             pinp->param(true);
             if (pinp->name() == "") pinp->name("__paramNumber" + cvtToStr(pinp->pinNum()));
         }
@@ -484,10 +486,12 @@ class LinkCellsVisitor final : public VNVisitor {
         // Module: Pick up modnames, so we can resolve cells later
         VL_RESTORER(m_modDepth);
         VL_RESTORER(m_modp);
+        VL_RESTORER(m_pkgp);
         {
             // For nested modules/classes, child below parent
             if (m_modp) newEdge(vertex(m_modp), vertex(nodep), 1, false);
             m_modp = nodep;
+            if (AstPackage* const pkgp = VN_CAST(nodep, Package)) m_pkgp = pkgp;
             // Need vertex to levelize even if no edges
             vertex(m_modp);
             ++m_modDepth;
@@ -539,19 +543,23 @@ class LinkCellsVisitor final : public VNVisitor {
         UINFO(4, "Link IfaceRef: " << nodep);
         // Use findIdUpward instead of findIdFlat; it doesn't matter for now
         // but we might support modules-under-modules someday.
-        AstNodeModule* const modp = resolveModule(nodep, nodep->ifaceName(), m_modp->libname());
-        if (modp) {
-            if (VN_IS(modp, Iface)) {
-                // Track module depths, so can sort list from parent down to children
-                if (!nodep->isVirtual()) newEdge(vertex(m_modp), vertex(modp), 1, false);
-                if (!nodep->cellp()) nodep->ifacep(VN_AS(modp, Iface));
-            } else if (VN_IS(modp, NotFoundModule)) {  // Will error out later
-            } else {
-                nodep->v3error("Non-interface used as an interface: "
-                               << nodep->ifaceNameQ() << "\n"
-                               << nodep->warnMore()
-                                      + "... Perhaps intended an instantiation but "
-                                        "are missing parenthesis (IEEE 1800-2023 23.3.2)?");
+        // A reference made for a cell already has the cell's module, and by name may be a
+        // recursive clone not yet in the symbol table
+        if (!nodep->cellp()) {
+            if (AstNodeModule* const modp
+                = resolveModule(nodep, nodep->ifaceName(), m_modp->libname())) {
+                if (VN_IS(modp, Iface)) {
+                    // Track module depths, so can sort list from parent down to children
+                    if (!nodep->isVirtual()) newEdge(vertex(m_modp), vertex(modp), 1, false);
+                    nodep->ifacep(VN_AS(modp, Iface));
+                } else if (VN_IS(modp, NotFoundModule)) {  // Will error out later
+                } else {
+                    nodep->v3error("Non-interface used as an interface: "
+                                   << nodep->ifaceNameQ() << "\n"
+                                   << nodep->warnMore()
+                                          + "... Perhaps intended an instantiation but "
+                                            "are missing parenthesis (IEEE 1800-2023 23.3.2)?");
+                }
             }
         }
         iterateChildren(nodep);
@@ -586,7 +594,10 @@ class LinkCellsVisitor final : public VNVisitor {
                 return;
             }
         }
-        newEdge(vertex(m_modp), vertex(nodep->packagep()), 1, false);
+        // Except within the package itself (e.g. a file included into the package imports it)
+        if (nodep->packagep() != m_pkgp) {
+            newEdge(vertex(m_modp), vertex(nodep->packagep()), 1, false);
+        }
     }
 
     void visit(AstBind* nodep) override {
@@ -610,7 +621,9 @@ class LinkCellsVisitor final : public VNVisitor {
             AstNode* const cellsp = nodep->cellsp()->unlinkFrBackWithNext();
             // Module may have already linked, so need to pick up these new cells
             VL_RESTORER(m_modp);
+            VL_RESTORER(m_fromBind);
             m_modp = modp;
+            m_fromBind = true;
             // Important that this adds to end, as next iterate assumes does all cells
             modp->addStmtsp(cellsp);
             iterateAndNextNull(cellsp);
@@ -636,6 +649,8 @@ class LinkCellsVisitor final : public VNVisitor {
             }
         }
         nodep->user1p(m_modp);
+        // Only set, as recursive module clones are revisited outside the bind
+        if (m_fromBind) nodep->fromBind(true);
         //
         if (!nodep->modp() || cloned) {
             UINFO(4, "Link Cell: " << nodep);
@@ -693,13 +708,14 @@ class LinkCellsVisitor final : public VNVisitor {
             pushDeletep(nodep->paramsp()->unlinkFrBackWithNext());
         }
         // Convert .* to list of pins
-        bool pinStar = false;
+        FileLine* pinStarFlp = nullptr;
         bool pinDotName = false;
         for (AstPin* const pinp : nodep->pinspList()) {
             if (pinp->svDotName()) pinDotName = true;
             if (pinp->dotStar()) {
-                if (pinStar) pinp->v3error("Duplicate .* in an instance (IEEE 1800-2023 23.3.2)");
-                pinStar = true;
+                if (pinStarFlp)
+                    pinp->v3error("Duplicate .* in an instance (IEEE 1800-2023 23.3.2)");
+                pinStarFlp = pinp->fileline();
                 // Done with this fake pin
                 VL_DO_DANGLING(pinp->unlinkFrBack()->deleteTree(), pinp);
             }
@@ -714,7 +730,7 @@ class LinkCellsVisitor final : public VNVisitor {
             // Note what pins exist
             std::unordered_set<string> ports;  // Symbol table of all connected port names
             for (AstPin* const pinp : nodep->pinspList()) {
-                if ((pinStar || pinDotName) && pinp->name().substr(0, 11) == "__pinNumber") {
+                if ((pinStarFlp || pinDotName) && pinp->name().substr(0, 11) == "__pinNumber") {
                     pinp->v3error("Mixing positional and .*/named instantiation connection"
                                   " (IEEE 1800-2023 23.3.2)");
                 }
@@ -737,13 +753,12 @@ class LinkCellsVisitor final : public VNVisitor {
 
                     if (ports.find(portp->name()) == ports.end()
                         && ports.find("__pinNumber" + cvtToStr(portp->pinNum())) == ports.end()) {
-                        if (pinStar) {
+                        if (pinStarFlp) {
                             UINFO(9, "    need .* PORT  " << portp);
                             // Create any not already connected
-                            AstPin* const newp
-                                = new AstPin{nodep->fileline(), 0, portp->name(),
-                                             new AstParseRef{nodep->fileline(), portp->name(),
-                                                             nullptr, nullptr}};
+                            AstPin* const newp = new AstPin{
+                                pinStarFlp, 0, portp->name(),
+                                new AstParseRef{pinStarFlp, portp->name(), nullptr, nullptr}};
                             newp->svDotName(true);
                             newp->svImplicit(true);
                             nodep->addPinsp(newp);
@@ -900,8 +915,7 @@ class LinkCellsVisitor final : public VNVisitor {
         UASSERT((hierIt != hierBlocks.end()) == !!v3Global.opt.hierChild(),
                 "information of the top module must exist if --hierarchical-child is set");
         // Look at the new modules, and store pointers to their names
-        for (AstNodeModule *nextp, *nodep = firstp; nodep; nodep = nextp) {
-            nextp = VN_AS(nodep->nextp(), NodeModule);
+        for (AstNodeModule* const nodep : VNList<AstNodeModule>{firstp}) {
             ++m_statModsScanned;
             if (AstPackage* const pkgp = VN_CAST(nodep, Package)) {
                 // Packages have their own global name space (IEEE 1800-2023 3.13)

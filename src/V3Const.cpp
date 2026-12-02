@@ -1151,6 +1151,8 @@ class ConstVisitor final : public VNVisitor {
         // BIASV(l,BIASV(CONSTrl,rr)) -> BIASV(CONSTrl,BIASV(l,rr)) ?
         const AstNodeBiComAsv* const bnodep = VN_CAST(nodep, NodeBiComAsv);
         if (!bnodep) return false;
+        // Would only swap two constants that operandAsvConst could not fold, forever
+        if (VN_IS(bnodep->lhsp(), Const)) return false;
         const AstNodeBiComAsv* const rnodep = VN_CAST(bnodep->rhsp(), NodeBiComAsv);
         if (!rnodep) return false;
         if (rnodep->type() != bnodep->type()) return false;
@@ -1855,6 +1857,8 @@ class ConstVisitor final : public VNVisitor {
         if (!thensp || thensp->nextp()) return false;  // Must be SINGLE statement
         if (!elsesp || elsesp->nextp()) return false;
         if (thensp->type() != elsesp->type()) return false;  // Can't mix an assigndly with assign
+        // The merged assignment would keep only the 'then' intra-assignment timing control
+        if (!thensp->timingControlp()->sameGateTree(elsesp->timingControlp())) return false;
         if (!thensp->lhsp()->sameGateTree(elsesp->lhsp())) return false;
         if (!thensp->rhsp()->gateTree()) return false;
         if (!elsesp->rhsp()->gateTree()) return false;
@@ -2570,7 +2574,10 @@ class ConstVisitor final : public VNVisitor {
                 nodep->addHereThisAsNext(asnp);
                 nodep->rhsp(new AstVarRef{rhsp->fileline(), tempPurep, VAccess::READ});
                 // Only the assignment of the temporary waits
-                if (waits) pushDeletep(nodep->timingControlp()->unlinkFrBack());
+                if (waits) {
+                    AstNode* const timingControlp = nodep->timingControlp();
+                    VL_DO_DANGLING(pushDeletep(timingControlp->unlinkFrBack()), timingControlp);
+                }
             } else if (need_temp) {
                 // The first time we constify, there may be the same variable on the LHS
                 // and RHS.  In that case, we must use temporaries, or {a,b}={b,a} will break.
@@ -2844,6 +2851,15 @@ class ConstVisitor final : public VNVisitor {
                     return true;
                 }
             }
+            const AstNodeDType* const srcDTypep = srcp->dtypep()->skipRefp();
+            if (VN_IS(srcDTypep, QueueDType) || VN_IS(srcDTypep, DynArrayDType)) {
+                // The leftmost bits of a dynamically sized source (IEEE 1800-2023 11.4.14.3)
+                const int width = dstDTypep->widthStream();
+                srcp = new AstCvtArrayToPacked{
+                    srcp->fileline(), srcp,
+                    srcp->findBitOrLogicDType(width, width, VSigning::UNSIGNED,
+                                              srcDTypep->subDTypep()->isFourstate())};
+            }
             const int sWidth = srcp->width();
             const int dWidth = dstp->width();
             if (VN_IS(dstDTypep, UnpackArrayDType)) {
@@ -2866,15 +2882,11 @@ class ConstVisitor final : public VNVisitor {
                     // Source narrower than destination: left-justify by shifting left.
                     // The right stream operator packs left-to-right, so remaining
                     // LSBs are zero-filled (IEEE 1800-2023 11.4.14.3).
-                    if (!VN_IS(srcp->dtypep()->skipRefp(), QueueDType)) {
-                        AstExtend* const extendp = new AstExtend{srcp->fileline(), srcp, dWidth};
-                        srcp = new AstShiftL{
-                            srcp->fileline(), extendp,
-                            new AstConst{srcp->fileline(), static_cast<uint32_t>(dWidth - sWidth)},
-                            dWidth};
-                    } else {  // if it is a queue we dont need do do a shiftL
-                        srcp = new AstExtend{srcp->fileline(), srcp};
-                    }
+                    AstExtend* const extendp = new AstExtend{srcp->fileline(), srcp, dWidth};
+                    srcp = new AstShiftL{
+                        srcp->fileline(), extendp,
+                        new AstConst{srcp->fileline(), static_cast<uint32_t>(dWidth - sWidth)},
+                        dWidth};
                 }
             }
             nodep->lhsp(dstp);
@@ -2897,7 +2909,9 @@ class ConstVisitor final : public VNVisitor {
                 srcp = packedp;
             } else if ((VN_IS(srcDTypep, QueueDType) || VN_IS(srcDTypep, DynArrayDType)
                         || VN_IS(srcDTypep, UnpackArrayDType))) {
-                if (VN_IS(dstDTypep, QueueDType) || VN_IS(dstDTypep, DynArrayDType)) {
+                const bool dynamicDst
+                    = VN_IS(dstDTypep, QueueDType) || VN_IS(dstDTypep, DynArrayDType);
+                if (dynamicDst || !VN_IS(srcDTypep, UnpackArrayDType)) {
                     int blockSize = 1;
                     if (const AstConst* const constp = VN_CAST(streamp->rhsp(), Const)) {
                         blockSize = constp->toSInt();
@@ -2914,20 +2928,27 @@ class ConstVisitor final : public VNVisitor {
                     // commented out to not fail v3error-coverage-checks.
                     // else {
                     // nodep->v3error("Stream block size must be constant (got " <<
-                    // streamp->rhsp()->prettyTypeName() << ")");
+                    // streamp->rhsp()->prettyTypeNameQ() << ")");
                     // }
                     int srcElementBits = 0;
                     if (const AstNodeDType* const elemDtp = srcDTypep->subDTypep()) {
                         srcElementBits = elemDtp->width();
                     }
+                    // A dynamically sized source is reversed before packing it left-justified,
+                    // as its width is not known
+                    AstNodeDType* const arrayDTypep
+                        = dynamicDst ? dstDTypep : srcp->dtypep()->skipRefp();
                     int dstElementBits = 0;
-                    if (const AstNodeDType* const elemDtp = dstDTypep->subDTypep()) {
+                    if (const AstNodeDType* const elemDtp = arrayDTypep->subDTypep()) {
                         dstElementBits = elemDtp->width();
                     }
                     streamp->unlinkFrBack();
                     srcp = new AstCvtArrayToArray{
-                        srcp->fileline(), srcp->unlinkFrBack(), dstDTypep,     true,
+                        srcp->fileline(), srcp->unlinkFrBack(), arrayDTypep,   true,
                         blockSize,        dstElementBits,       srcElementBits};
+                    if (!dynamicDst) {
+                        srcp = new AstCvtArrayToPacked{srcp->fileline(), srcp, dstDTypep};
+                    }
                     nodep->rhsp(srcp);
                     VL_DO_DANGLING(pushDeletep(streamp), streamp);
                 } else {
@@ -2982,9 +3003,9 @@ class ConstVisitor final : public VNVisitor {
             const AstNode* errorp = simvis.whyNotNodep();
             if (!errorp) errorp = nodep;
             nodep->v3error("Expecting expression to be constant, but can't determine constant for "
-                           << nodep->prettyTypeName() << '\n'
+                           << nodep->prettyTypeNameQ() << '\n'
                            << errorp->warnOther() << "... Location of non-constant "
-                           << errorp->prettyTypeName() << ": " << simvis.whyNotMessage());
+                           << errorp->prettyTypeNameQ() << ": " << simvis.whyNotMessage());
             VL_DO_DANGLING(replaceZero(nodep), nodep);
         } else {
             // Fetch the result
@@ -3116,6 +3137,15 @@ class ConstVisitor final : public VNVisitor {
         } else if (!VN_IS(nodep->lhsp(), Const)) {
             return false;
         }
+        replaceWithSimulation(nodep);
+        return true;
+    }
+    bool matchAggregateEqConst(AstNodeBiop* nodep) {
+        // Equality of constant unpacked arrays or structs. V3Width allows no other operators on
+        // them, and made both operands the same type.
+        if (!VN_IS(nodep->lhsp(), ConsArray) && !VN_IS(nodep->lhsp(), ConsStruct)) return false;
+        if (!nodep->lhsp()->isConstantTree()) return false;
+        if (!nodep->rhsp()->isConstantTree()) return false;
         replaceWithSimulation(nodep);
         return true;
     }
@@ -3423,11 +3453,17 @@ class ConstVisitor final : public VNVisitor {
         replaceWithSimulation(nodep);
     }
 
+    // Not folded, so not constant
+    void visit(AstAssocSel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
+    void visit(AstDynArraySel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
+    void visit(AstQueueSel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
+    void visit(AstWildcardSel* nodep) override { visit(static_cast<AstNode*>(nodep)); }
+
     void visit(AstStructSel* nodep) override {
         iterateChildren(nodep);
 
         if (const AstConsStruct* const consp = VN_CAST(nodep->fromp(), ConsStruct)) {
-            AstNodeExpr* const valuep = consp->memberValuep(nodep->name());
+            AstNodeExpr* const valuep = consp->memberValuep(nodep->memberp());
             if (const AstConst* const constp = VN_CAST(valuep, Const)) {
                 VL_DO_DANGLING(replaceNum(nodep, constp->num()), nodep);
             } else {
@@ -3441,6 +3477,7 @@ class ConstVisitor final : public VNVisitor {
         m_hasJumpDelay = true;
         iterateChildren(nodep);
     }
+    void visit(AstRtmdVar*) override {}  // Descriptors reference the variable, even parameters
     void visit(AstNodeVarRef* nodep) override {
         iterateChildren(nodep);
         UASSERT_OBJ(nodep->varp(), nodep, "Not linked");
@@ -3479,16 +3516,9 @@ class ConstVisitor final : public VNVisitor {
                 } else if (const AstConst* const itemp = VN_CAST(selItemp, Const)) {
                     VL_DO_DANGLING(replaceNum(nodep, itemp->num()), nodep);
                     did = true;
-                } else if (m_params && consp) {
-                    // Allow parameters to pass arrays
-                    // Earlier recursion of ConsArray made sure each array value is constant
-                    // This exception is fairly fragile, i.e. doesn't
-                    // support arrays of arrays or other stuff
-                    AstNode* const newp = valuep->cloneTree(false);
-                    nodep->replaceWithKeepDType(newp);
-                    VL_DO_DANGLING(pushDeletep(nodep), nodep);
-                    did = true;
-                } else if (m_params && VN_IS(valuep, ConsStruct)) {
+                } else if (m_params && VN_IS(valuep, NodeCons)
+                           && VN_AS(valuep, NodeCons)->isConstantTree()) {
+                    // Allow parameters to pass aggregates
                     AstNode* const newp = valuep->cloneTree(false);
                     nodep->replaceWithKeepDType(newp);
                     VL_DO_DANGLING(pushDeletep(nodep), nodep);
@@ -3653,7 +3683,9 @@ class ConstVisitor final : public VNVisitor {
             // Finally sort by edge, AFTER variable, as we want multiple edges for same var
             // adjacent. note the SenTree optimizer requires this order (more general first,
             // less general last)
-            return lhsp->edgeType() < rhsp->edgeType();
+            if (lhsp->edgeType() != rhsp->edgeType()) return lhsp->edgeType() < rhsp->edgeType();
+            // Unconditional terms before 'iff' terms, as the former subsume the latter
+            return !lhsp->condp() && rhsp->condp();
         }
     };
 
@@ -3700,6 +3732,11 @@ class ConstVisitor final : public VNVisitor {
                 if (!lSenp || !rSenp) continue;
 
                 if (lSenp->sameGateTree(rSenp)) {
+                    const AstNodeExpr* const lCondp = lItemp->condp();
+                    const AstNodeExpr* const rCondp = rItemp->condp();
+                    const bool sameCond
+                        = lCondp ? (rCondp && lCondp->sameGateTree(rCondp)) : !rCondp;
+                    if (!sameCond) continue;
                     // POSEDGE or NEGEDGE -> BOTHEDGE. (We've sorted POSEDGE, before NEGEDGE, so we
                     // do not need to test for the opposite orders.)
                     if (lItemp->edgeType() == VEdgeType::ET_POSEDGE
@@ -3708,7 +3745,6 @@ class ConstVisitor final : public VNVisitor {
                         lItemp->edgeType(VEdgeType::ET_BOTHEDGE);
                         rItemp->edgeType(VEdgeType::ET_BOTHEDGE);
                     }
-
                     // Remove identical expressions
                     if (lItemp->edgeType() == rItemp->edgeType()) {
                         VL_DO_DANGLING(pushDeletep(rItemp->unlinkFrBack()), rItemp);
@@ -3841,7 +3877,7 @@ class ConstVisitor final : public VNVisitor {
                 // commented out to not fail v3error-coverage-checks.
                 // else {
                 //    nodep->v3error("Stream block size must be constant (got " <<
-                //    streamp->rhsp()->prettyTypeName() << ")");
+                //    streamp->rhsp()->prettyTypeNameQ() << ")");
                 // }
                 int srcElementBits = 0;
                 if (const AstNodeDType* const elemDtp = srcDTypep->subDTypep()) {
@@ -3938,7 +3974,8 @@ class ConstVisitor final : public VNVisitor {
                 condp->unlinkFrBackWithNext();
                 elsesp->unlinkFrBackWithNext();
                 if (nodep->thensp()) {  // Must have been comment
-                    pushDeletep(nodep->thensp()->unlinkFrBackWithNext());
+                    AstNode* const thensp = nodep->thensp();
+                    VL_DO_DANGLING(pushDeletep(thensp->unlinkFrBackWithNext()), thensp);
                 }
                 nodep->condp(new AstLogNot{condp->fileline(),
                                            condp});  // LogNot, as C++ optimization also possible
@@ -4267,10 +4304,8 @@ class ConstVisitor final : public VNVisitor {
         if (operandBoolShift(nodep->condp())) replaceBoolShift(nodep->condp());
     }
 
-    void visit(AstConsArray* nodep) override { iterateChildren(nodep); }
-    void visit(AstConsStruct* nodep) override { iterateChildren(nodep); }
-    void visit(AstConsStructItem* nodep) override { iterateChildren(nodep); }
-    void visit(AstConsArrayItem* nodep) override { iterateChildren(nodep); }
+    void visit(AstNodeCons* nodep) override { iterateChildren(nodep); }
+    void visit(AstNodeConsItem* nodep) override { iterateChildren(nodep); }
     void visit(AstUnbounded* nodep) override { iterateChildren(nodep); }
     // These are converted by V3Param.  Don't constify as we don't want the
     // from() VARREF to disappear, if any.
@@ -4325,7 +4360,8 @@ class ConstVisitor final : public VNVisitor {
     void visit(AstJumpGo* nodep) override {
         // Any statements following the JumpGo (at this statement level) never execute, delete
         if (nodep->nextp() && canDeleteStatements()) {
-            pushDeletep(nodep->nextp()->unlinkFrBackWithNext());
+            AstNode* const nextp = nodep->nextp();
+            VL_DO_DANGLING(pushDeletep(nextp->unlinkFrBackWithNext()), nextp);
         }
 
         // JumpGo as last statement in target JumpBlock (including last in a last sub-list),
@@ -4375,7 +4411,11 @@ class ConstVisitor final : public VNVisitor {
     //-----
     // clang-format off
     TREE_SKIP_VISIT("ArraySel");
+    TREE_SKIP_VISIT("AssocSel");
     TREE_SKIP_VISIT("CAwait");
+    TREE_SKIP_VISIT("DynArraySel");
+    TREE_SKIP_VISIT("QueueSel");
+    TREE_SKIP_VISIT("WildcardSel");
 
     //-----
     //  "AstNODETYPE {             # bracket not paren
@@ -4409,6 +4449,10 @@ class ConstVisitor final : public VNVisitor {
     TREEOPA("AstNodeBiop {$lhsp.castConst, $rhsp.castConst, nodep->isPredictOptimizable()}",  "replaceConst(nodep)");
     TREEOPA("AstNodeUniop{$lhsp.castConst, nodep->isPredictOptimizable()}",  "replaceConst(nodep)");
     TREEOPA("AstNodeQuadop{$lhsp.castConst, $rhsp.castConst, $thsp.castConst, $fhsp.castConst}",  "replaceConst(nodep)");
+    TREEOP ("AstEq     {matchAggregateEqConst(nodep)}",  "DONE");
+    TREEOP ("AstEqCase {matchAggregateEqConst(nodep)}",  "DONE");
+    TREEOP ("AstNeq    {matchAggregateEqConst(nodep)}",  "DONE");
+    TREEOP ("AstNeqCase{matchAggregateEqConst(nodep)}",  "DONE");
     // Zero on one side or the other
     TREEOP ("AstAdd   {$lhsp.isZero, $rhsp}",   "replaceWRhs(nodep)");
     TREEOP ("AstAnd   {$lhsp.isZero, $rhsp}",   "replaceValChkPure(nodep, 0)");
@@ -4741,7 +4785,7 @@ class ConstVisitor final : public VNVisitor {
                 return;
             } else {
                 nodep->v3error("Expecting expression to be constant, but can't convert a "
-                               << nodep->prettyTypeName() << " to constant.");
+                               << nodep->prettyTypeNameQ() << " to constant.");
             }
         } else {
             if (nodep->isTimingControl()) m_hasJumpDelay = true;
@@ -4827,10 +4871,9 @@ void V3Const::collectFixedAggregateTerms(VNDeleter& deleter, AstNodeExpr* const 
                 termps, packReal, warnImpure);
         }
     } else if (sdtypep && !sdtypep->packed()) {
-        for (const AstMemberDType* const itemp : sdtypep->memberspList()) {
+        for (AstMemberDType* const itemp : sdtypep->memberspList()) {
             AstStructSel* const selp
-                = new AstStructSel{flp, fromp->cloneTree(false, warnImpure), itemp->name()};
-            selp->dtypeFrom(itemp->dtypep());
+                = new AstStructSel{flp, fromp->cloneTree(false, warnImpure), itemp};
             selp->didWidth(true);
             collectFixedAggregateTerms(deleter, selp, termps, packReal, warnImpure);
         }

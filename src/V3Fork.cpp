@@ -278,6 +278,8 @@ class DynScopeVisitor final : public VNVisitor {
                                         // i.e. not immediately followed by 'disable fork'
     bool m_afterTimingControl = false;  // A timing control might've be executed in the current
                                         // process
+    bool m_inJoinNoneBranch = false;  // Under a join_none branch, which only starts once the
+                                      // parent blocks
     size_t m_id = 0;  // Unique ID for a frame
     size_t m_class_id = 0;  // Unique ID for a frame class
 
@@ -310,6 +312,7 @@ class DynScopeVisitor final : public VNVisitor {
         AstMemberRef* const memberRefp = new AstMemberRef{
             refp->fileline(), new AstVarRef{refp->fileline(), dynScope.m_handlep, refp->access()},
             refp->varp()};
+        memberRefp->access(refp->access());
         if (refp->varp()->direction().isAny()) {
             memberRefp->varp(
                 VN_AS(m_memberMap.findMember(dynScope.m_classp, refp->varp()->name()), Var));
@@ -330,7 +333,7 @@ class DynScopeVisitor final : public VNVisitor {
         if (r.second) m_frameOrder.push_back(nodep);
     }
     void bindInitIterate(AstNode* stmtsp, ForkDynScopeFrame* framep) {
-        for (AstNode* stmtp = stmtsp; stmtp; stmtp = stmtp->nextp()) {
+        for (AstNode* const stmtp : VNList<AstNode>{stmtsp}) {
             if (AstAssign* const asgnp = VN_CAST(stmtp, Assign)) {
                 bindNodeToDynScope(asgnp->lhsp(), framep);
                 iterate(asgnp->rhsp());
@@ -352,13 +355,12 @@ class DynScopeVisitor final : public VNVisitor {
         const AstVar* const varp = refp->varp();
         return
             // Can this variable escape the scope
-            ((m_forkDepth > varp->user1()) && varp->isFuncLocal())
-            && varp->lifetime().isAutomatic()
+            (m_forkDepth > varp->user1()) && varp->lifetime().isAutomatic()
             && (
                 // Is it mutated
                 (varp->isClassHandleValue() ? refp->user2() : refp->access().isWriteOrRW())
                 // Or is it after a timing-control event
-                || m_afterTimingControl);
+                || m_afterTimingControl || m_inJoinNoneBranch);
     }
 
     // VISITORS
@@ -386,6 +388,8 @@ class DynScopeVisitor final : public VNVisitor {
     void visit(AstFork* nodep) override {
         VL_RESTORER(m_forkDepth);
         VL_RESTORER(m_survivingForkDepth);
+        VL_RESTORER(m_inJoinNoneBranch);
+        if (nodep->joinType().joinNone()) m_inJoinNoneBranch = true;
         if (!nodep->joinType().join()) {
             ++m_forkDepth;
             // A following 'disable fork' kills the children before the enclosing process
@@ -536,15 +540,13 @@ class ForkVisitor final : public VNVisitor {
 
     // METHODS
     AstVar* capture(AstVarRef* refp) {
-        AstVar* varp = nullptr;
-        for (varp = m_capturedVarsp; varp; varp = VN_AS(varp->nextp(), Var)) {
-            if (varp->name() == refp->name()) break;
+        for (AstVar* const varp : VNList<AstVar>{m_capturedVarsp}) {
+            if (varp->name() == refp->name()) return varp;
         }
-        if (varp) return varp;
 
         // Create a local copy to capture
         FileLine* const flp = refp->fileline();
-        varp = new AstVar{flp, VVarType::BLOCKTEMP, refp->name(), refp->dtypep()};
+        AstVar* const varp = new AstVar{flp, VVarType::BLOCKTEMP, refp->name(), refp->dtypep()};
         varp->direction(VDirection::INPUT);
         varp->funcLocal(true);
         varp->lifetime(VLifetime::AUTOMATIC_EXPLICIT);
@@ -640,7 +642,11 @@ class ForkVisitor final : public VNVisitor {
     }
     static bool forkIsDisableable(AstFork* const nodep) {
         for (AstForkItem* const itemp : nodep->forkspList()) {
-            if (isDisableQueuePushSelfPrefix(itemp->stmtsp())) return true;
+            // A disable wrapper is its fork's only branch, so no sibling needs deferring, and
+            // deferring it would suspend the caller of a task that is never disabled
+            if (!itemp->disableWrapper() && isDisableQueuePushSelfPrefix(itemp->stmtsp())) {
+                return true;
+            }
         }
         return false;
     }

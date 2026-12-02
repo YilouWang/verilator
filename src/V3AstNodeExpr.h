@@ -174,6 +174,7 @@ public:
     bool sizeMattersLhs() const override { return false; }
     bool sizeMattersRhs() const override { return false; }
     bool isSystemFunc() const override { return true; }
+    bool isPure() override { return false; }  // Writes the seed
     int instrCount() const override { return INSTR_COUNT_DBL_TRIG; }
     void numberOperate(V3Number&, const V3Number&, const V3Number&) override { V3ERROR_NA; }
 };
@@ -488,6 +489,7 @@ public:
     bool sizeMattersRhs() const override { return false; }
     bool sizeMattersThs() const override { return false; }
     bool isSystemFunc() const override { return true; }
+    bool isPure() override { return false; }  // Writes the seed
     int instrCount() const override { return INSTR_COUNT_DBL_TRIG; }
     void numberOperate(V3Number& out, const V3Number& lhs, const V3Number& rhs,
                        const V3Number& ths) override {
@@ -865,6 +867,10 @@ public:
     string emitC() override { V3ERROR_NA_RETURN(""); }
     bool cleanOut() const override { return true; }
     VCFunction function() const VL_MT_STABLE { return m_function; }
+    void function(const VCFunction value) {
+        m_function = value;
+        m_purity.clearCache();
+    }
 
 private:
     bool getPurity();
@@ -1266,6 +1272,29 @@ public:
     string emitC() final override { V3ERROR_NA_RETURN(""); }
     bool cleanOut() const final override { V3ERROR_NA_RETURN(true); }
 };
+class AstCoverageControl final : public AstNodeExpr {
+    // $coverage_control, replaced in V3Width
+    // @astgen op1 := controlp : AstNodeExpr
+    // @astgen op2 := coverageTypep : AstNodeExpr
+    // @astgen op3 := scopeDefp : AstNodeExpr
+    const bool m_rootInstance;  // The modules_or_instance argument is $root
+public:
+    AstCoverageControl(FileLine* fl, AstNodeExpr* controlp, AstNodeExpr* coverageTypep,
+                       AstNodeExpr* scopeDefp, bool rootInstance)
+        : ASTGEN_SUPER_CoverageControl(fl)
+        , m_rootInstance{rootInstance} {
+        this->controlp(controlp);
+        this->coverageTypep(coverageTypep);
+        this->scopeDefp(scopeDefp);
+    }
+    ASTGEN_MEMBERS_AstCoverageControl;
+    void dump(std::ostream& str) const override;
+    void dumpJson(std::ostream& str) const override;
+    bool rootInstance() const { return m_rootInstance; }
+    string emitVerilog() override { V3ERROR_NA_RETURN(""); }
+    string emitC() override { V3ERROR_NA_RETURN(""); }
+    bool cleanOut() const override { V3ERROR_NA_RETURN(true); }
+};
 class AstCvtArrayToArray final : public AstNodeExpr {
     // Copy/Cast from dynamic/unpacked types to dynamic/unpacked types
     // @astgen op1 := fromp : AstNodeExpr
@@ -1308,15 +1337,39 @@ public:
 class AstCvtArrayToPacked final : public AstNodeExpr {
     // Cast from dynamic queue data type to packed array
     // @astgen op1 := fromp : AstNodeExpr
+    const int m_packedWidth;  // Width the source is left-justified in, kept if dtype narrows
 public:
     // cppcheck-suppress constParameterPointer
     // cppcheck-suppress constParameterCallback
     AstCvtArrayToPacked(FileLine* fl, AstNodeExpr* fromp, AstNodeDType* dtp)
-        : ASTGEN_SUPER_CvtArrayToPacked(fl) {
+        : ASTGEN_SUPER_CvtArrayToPacked(fl)
+        , m_packedWidth{dtp->widthMin()} {
         this->fromp(fromp);
         dtypeFrom(dtp);
     }
     ASTGEN_MEMBERS_AstCvtArrayToPacked;
+    bool sameNode(const AstNode* samep) const override {
+        return packedWidth() == VN_DBG_AS(samep, CvtArrayToPacked)->packedWidth();
+    }
+    void dump(std::ostream& str) const override;
+    void dumpJson(std::ostream& str) const override;
+    string emitVerilog() override { V3ERROR_NA_RETURN(""); }
+    string emitC() override { V3ERROR_NA_RETURN(""); }
+    bool cleanOut() const override { return true; }
+    int packedWidth() const { return m_packedWidth; }
+};
+class AstCvtArrayToString final : public AstNodeExpr {
+    // Cast from a dynamic array, queue or unpacked array of bytes to string
+    // @astgen op1 := fromp : AstNodeExpr
+public:
+    // cppcheck-suppress constParameterPointer
+    // cppcheck-suppress constParameterCallback
+    AstCvtArrayToString(FileLine* fl, AstNodeExpr* fromp, AstNodeDType* dtp)
+        : ASTGEN_SUPER_CvtArrayToString(fl) {
+        this->fromp(fromp);
+        dtypeFrom(dtp);
+    }
+    ASTGEN_MEMBERS_AstCvtArrayToString;
     string emitVerilog() override { V3ERROR_NA_RETURN(""); }
     string emitC() override { V3ERROR_NA_RETURN(""); }
     bool cleanOut() const override { return true; }
@@ -1351,6 +1404,22 @@ public:
         dtypeFrom(dtp);
     }
     ASTGEN_MEMBERS_AstCvtQueueToUnpack;
+    string emitVerilog() override { V3ERROR_NA_RETURN(""); }
+    string emitC() override { V3ERROR_NA_RETURN(""); }
+    bool cleanOut() const override { return true; }
+};
+class AstCvtStringToQueue final : public AstNodeExpr {
+    // Cast from string to a dynamic array or queue of bytes
+    // @astgen op1 := fromp : AstNodeExpr
+public:
+    // cppcheck-suppress constParameterPointer
+    // cppcheck-suppress constParameterCallback
+    AstCvtStringToQueue(FileLine* fl, AstNodeExpr* fromp, AstNodeDType* dtp)
+        : ASTGEN_SUPER_CvtStringToQueue(fl) {
+        this->fromp(fromp);
+        dtypeFrom(dtp);
+    }
+    ASTGEN_MEMBERS_AstCvtStringToQueue;
     string emitVerilog() override { V3ERROR_NA_RETURN(""); }
     string emitC() override { V3ERROR_NA_RETURN(""); }
     bool cleanOut() const override { return true; }
@@ -1481,6 +1550,31 @@ public:
     bool cleanOut() const override { return true; }
     AstNodeModule* classOrPackagep() const { return m_classOrPackagep; }
     void classOrPackagep(AstNodeModule* nodep) { m_classOrPackagep = nodep; }
+};
+class AstEventually final : public AstNodeExpr {
+    // eventually property expression (IEEE 1800-2023 16.12.13)
+    // @astgen op1 := exprp : AstNodeExpr
+    // @astgen op2 := loBoundp : Optional[AstNodeExpr]
+    // @astgen op3 := hiBoundp : Optional[AstNodeExpr]
+    const bool m_isStrong = false;  // s_ prefix
+public:
+    AstEventually(FileLine* fl, AstNodeExpr* exprp, AstNodeExpr* loBoundp, AstNodeExpr* hiBoundp,
+                  bool isStrong)
+        : ASTGEN_SUPER_Eventually(fl)
+        , m_isStrong{isStrong} {
+        this->exprp(exprp);
+        this->loBoundp(loBoundp);
+        this->hiBoundp(hiBoundp);
+        dtypeSetBit();
+    }
+    ASTGEN_MEMBERS_AstEventually;
+    void dump(std::ostream& str) const override;
+    void dumpJson(std::ostream& str) const override;
+    string emitVerilog() override { V3ERROR_NA_RETURN(""); }
+    string emitC() override { V3ERROR_NA_RETURN(""); }
+    bool cleanOut() const override { V3ERROR_NA_RETURN(""); }
+    bool isStrong() const { return m_isStrong; }
+    string verilogKwd() const override { return isStrong() ? "s_eventually" : "eventually"; }
 };
 class AstExprStmt final : public AstNodeExpr {
     // Perform a statement, often assignment inside an expression node,
@@ -1624,14 +1718,15 @@ public:
 class AstFScanF final : public AstNodeExpr {
     // @astgen op1 := exprsp : List[AstNodeExpr] // VarRefs for results
     // @astgen op2 := filep : Optional[AstNodeExpr] // file (must be a VarRef)
+    // @astgen op3 := formatp : Optional[AstNodeExpr] // Runtime format, else text()
     string m_text;
 
 public:
-    AstFScanF(FileLine* fl, const string& text, AstNodeExpr* filep, AstNodeExpr* exprsp)
-        : ASTGEN_SUPER_FScanF(fl)
-        , m_text{text} {
+    AstFScanF(FileLine* fl, AstNodeExpr* formatp, AstNodeExpr* filep, AstNodeExpr* exprsp)
+        : ASTGEN_SUPER_FScanF(fl) {
         addExprsp(exprsp);
         this->filep(filep);
+        this->formatp(formatp);
         dtypeSetInteger2State();  // Spec says integer return
     }
     ASTGEN_MEMBERS_AstFScanF;
@@ -2256,15 +2351,17 @@ public:
     bool isSystemFunc() const override { return true; }
 };
 class AstSClocked final : public AstNodeExpr {
-    // Sequence expression with an explicit leading clocking event
+    // Sequence or property expression with an explicit leading clocking event
     // IEEE 1800-2023 16.7: sequence_expr ::= clocking_event sequence_expr
-    // The clocking event is hoisted to the enclosing assertion clock by V3AssertNfa.
-    // @astgen op1 := sensesp : AstSenItem
+    // IEEE 1800-2023 A.2.10: property_expr ::= clocking_event property_expr
+    // The clocking event is hoisted to the enclosing assertion clock by V3LinkParse and
+    // V3AssertNfa.
+    // @astgen op1 := sensesp : List[AstSenItem]
     // @astgen op2 := exprp : AstNodeExpr
 public:
     AstSClocked(FileLine* fl, AstSenItem* sensesp, AstNodeExpr* exprp)
         : ASTGEN_SUPER_SClocked(fl) {
-        this->sensesp(sensesp);
+        addSensesp(sensesp);
         this->exprp(exprp);
         dtypeSetBit();
     }
@@ -2322,20 +2419,6 @@ public:
     }
     bool unbounded() const { return m_unbounded; }
     bool isMultiCycleSva() const override { return true; }
-};
-class AstSEventually final : public AstNodeExpr {
-    // s_eventually
-    // @astgen op1 := exprp : AstNodeExpr
-public:
-    explicit AstSEventually(FileLine* fl, AstNodeExpr* exprp)
-        : ASTGEN_SUPER_SEventually(fl) {
-        this->exprp(exprp);
-        dtypeSetBit();
-    }
-    ASTGEN_MEMBERS_AstSEventually;
-    string emitVerilog() override { V3ERROR_NA_RETURN(""); }
-    string emitC() override { V3ERROR_NA_RETURN(""); }
-    bool cleanOut() const override { V3ERROR_NA_RETURN(""); }
 };
 class AstSExpr final : public AstNodeExpr {
     // Sequence expression
@@ -2547,15 +2630,16 @@ public:
 class AstSScanF final : public AstNodeExpr {
     // @astgen op1 := exprsp : List[AstNodeExpr] // VarRefs for results
     // @astgen op2 := fromp : AstNodeExpr
+    // @astgen op3 := formatp : Optional[AstNodeExpr] // Runtime format, else text()
     string m_text;
     VTimescale m_timeunit;  // Parent module time unit
 
 public:
-    AstSScanF(FileLine* fl, const string& text, AstNodeExpr* fromp, AstNodeExpr* exprsp)
-        : ASTGEN_SUPER_SScanF(fl)
-        , m_text{text} {
+    AstSScanF(FileLine* fl, AstNodeExpr* formatp, AstNodeExpr* fromp, AstNodeExpr* exprsp)
+        : ASTGEN_SUPER_SScanF(fl) {
         addExprsp(exprsp);
         this->fromp(fromp);
+        this->formatp(formatp);
         dtypeSetInteger2State();  // Spec says integer return
     }
     ASTGEN_MEMBERS_AstSScanF;
@@ -2573,6 +2657,7 @@ public:
         return text() == asamep->text() && timeunit() == asamep->timeunit();
     }
     string text() const { return m_text; }  // * = Text to display
+    void text(const string& text) { m_text = text; }
     VTimescale timeunit() const { return m_timeunit; }
     void timeunit(const VTimescale& flag) { m_timeunit = flag; }
     bool isSystemFunc() const override { return true; }
@@ -2739,27 +2824,31 @@ class AstStructSel final : public AstNodeExpr {
     // Parents: math|stmt
     // Children: varref, math
     // @astgen op1 := fromp : AstNodeExpr
-    string m_name;  // Name of the member
+    // @astgen ptr := m_memberp : AstMemberDType  // The member selected
 public:
-    AstStructSel(FileLine* fl, AstNodeExpr* fromp, const string& name)
+    AstStructSel(FileLine* fl, AstNodeExpr* fromp, AstMemberDType* memberp)
         : ASTGEN_SUPER_StructSel(fl)
-        , m_name{name} {
+        , m_memberp{memberp} {
         this->fromp(fromp);
-        dtypep(nullptr);  // V3Width will resolve
+        dtypep(memberp->subDTypep()->skipRefToEnump());
     }
     ASTGEN_MEMBERS_AstStructSel;
-    string name() const override VL_MT_STABLE { return m_name; }
-    void name(const string& name) override { m_name = name; }
+    const char* broken() const override {
+        BROKEN_RTN(m_memberp->parentp() != fromp()->dtypep()->skipRefp());
+        return nullptr;
+    }
+    string name() const override VL_MT_STABLE { return m_memberp->name(); }
+    AstMemberDType* memberp() const { return m_memberp; }
     string emitVerilog() override { V3ERROR_NA_RETURN(""); }
     string emitC() override { V3ERROR_NA_RETURN(""); }
     bool cleanOut() const override {
         // Not a union
-        return VN_IS(fromp()->dtypep()->skipRefp(), StructDType);
+        return VN_IS(m_memberp->parentp(), StructDType);
     }
     bool isPure() override { return fromp()->isPure(); }
     bool sameNode(const AstNode* samep) const override {
         const AstStructSel* const sp = VN_DBG_AS(samep, StructSel);
-        return m_name == sp->m_name;
+        return m_memberp == sp->m_memberp;
     }
     int instrCount() const override { return widthInstrs(); }
 };
@@ -3267,6 +3356,7 @@ public:
     void numberOperate(V3Number& out, const V3Number& lhs, const V3Number& rhs) override {
         out.opWildEq(lhs, rhs);
     }
+    string verilogKwd() const override { return "==?"; }
     string emitVerilog() override { return "%k(%l %f==? %r)"; }
     string emitC() override {
         if (v3Global.opt.fourstate()) {
@@ -3842,6 +3932,7 @@ public:
     void numberOperate(V3Number& out, const V3Number& lhs, const V3Number& rhs) override {
         out.opWildNeq(lhs, rhs);
     }
+    string verilogKwd() const override { return "!=?"; }
     string emitVerilog() override { return "%k(%l %f!=? %r)"; }
     string emitC() override {
         if (v3Global.opt.fourstate()) {
@@ -4505,6 +4596,7 @@ public:
     void numberOperate(V3Number& out, const V3Number& lhs, const V3Number& rhs) override {
         out.opCaseEq(lhs, rhs);
     }
+    string verilogKwd() const override { return "==="; }
     string emitVerilog() override { return "%k(%l %f=== %r)"; }
     string emitC() override { return "VL_EQ_%lq(%lW, %P, %li, %ri)"; }
     string emitSimpleOperator() override { return "=="; }
@@ -4630,6 +4722,7 @@ public:
     void numberOperate(V3Number& out, const V3Number& lhs, const V3Number& rhs) override {
         out.opCaseNeq(lhs, rhs);
     }
+    string verilogKwd() const override { return "!=="; }
     string emitVerilog() override { return "%k(%l %f!== %r)"; }
     string emitC() override { return "VL_NEQ_%lq(%lW, %P, %li, %ri)"; }
     string emitSimpleOperator() override { return "!="; }
@@ -4915,23 +5008,15 @@ public:
 // === AstNodeSel ===
 class AstArraySel final : public AstNodeSel {
     // @astgen makeDfgVertex
-    void init(const AstNode* fromp) {
-        if (fromp && VN_IS(fromp->dtypep()->skipRefp(), NodeArrayDType)) {
-            // Strip off array to find what array references
-            dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), NodeArrayDType)->subDTypep());
-        }
-    }
-
 public:
     AstArraySel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* bitp)
         : ASTGEN_SUPER_ArraySel(fl, fromp, bitp) {
-        init(fromp);
+        dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), UnpackArrayDType)->subDTypep());
     }
     AstArraySel(FileLine* fl, AstNodeExpr* fromp, int bit)
-        : ASTGEN_SUPER_ArraySel(fl, fromp, new AstConst(fl, bit)) {  // Need () constructor
-        init(fromp);
-    }
+        : AstArraySel{fl, fromp, new AstConst(fl, bit)} {}  // Need () constructor
     ASTGEN_MEMBERS_AstArraySel;
+    const char* broken() const override;
     void numberOperate(V3Number&, const V3Number&, const V3Number&) override { V3ERROR_NA; }
     string emitVerilog() override { return "%k(%l%f[%r])"; }
     string emitC() override { V3ERROR_NA_RETURN(""); }  // Special cased
@@ -4941,66 +5026,108 @@ public:
     bool cleanRhs() const override { return true; }
     bool sizeMattersLhs() const override { return false; }
     bool sizeMattersRhs() const override { return false; }
-    bool isGateOptimizable() const override { return true; }  // esp for V3Const::ifSameAssign
+    bool isGateOptimizable() const override { return true; }
     bool isPredictOptimizable() const override { return true; }
     bool sameNode(const AstNode* /*samep*/) const override { return true; }
     int instrCount() const override { return widthInstrs(); }
 };
 class AstAssocSel final : public AstNodeSel {
-    void init(const AstNode* fromp) {
-        if (fromp && VN_IS(fromp->dtypep()->skipRefp(), AssocArrayDType)) {
-            // Strip off array to find what array references
-            dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), AssocArrayDType)->subDTypep());
-        }
-    }
-
 public:
     AstAssocSel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* bitp)
         : ASTGEN_SUPER_AssocSel(fl, fromp, bitp) {
-        init(fromp);
+        dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), AssocArrayDType)->subDTypep());
     }
     ASTGEN_MEMBERS_AstAssocSel;
+    const char* broken() const override;
     void numberOperate(V3Number&, const V3Number&, const V3Number&) override { V3ERROR_NA; }
     string emitVerilog() override { return "%k(%l%f[%r])"; }
-    string emitC() override { return "%li%k[%ri]"; }
+    string emitC() override { V3ERROR_NA_RETURN(""); }  // Special cased
     string emitSMT() const override { return "(select %l %r)"; }
     bool cleanOut() const override { return true; }
     bool cleanLhs() const override { return false; }
     bool cleanRhs() const override { return true; }
     bool sizeMattersLhs() const override { return false; }
     bool sizeMattersRhs() const override { return false; }
-    bool isGateOptimizable() const override {
-        return !isLValue();  // AssocSel creates on miss
-    }
+    bool isGateOptimizable() const override { return !isLValue(); }  // Writes can insert
     bool isPredictOptimizable() const override { return false; }
-    bool isPure() override { return !isLValue(); }  // AssocSel creates on miss
+    // Writing a missing element creates it
+    bool isPure() override { return AstNodeSel::isPure() && !isLValue(); }
     bool sameNode(const AstNode* /*samep*/) const override { return true; }
     int instrCount() const override { return widthInstrs(); }
 };
-class AstWildcardSel final : public AstNodeSel {
-    void init(const AstNode* fromp) {
-        if (fromp && VN_IS(fromp->dtypep()->skipRefp(), WildcardArrayDType)) {
-            // Strip off array to find what array references
-            dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), WildcardArrayDType)->subDTypep());
-        }
-    }
-
+class AstDynArraySel final : public AstNodeSel {
+    // Element of a dynamic array
 public:
-    AstWildcardSel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* bitp)
-        : ASTGEN_SUPER_WildcardSel(fl, fromp, bitp) {
-        init(fromp);
+    AstDynArraySel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* bitp)
+        : ASTGEN_SUPER_DynArraySel(fl, fromp, bitp) {
+        dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), DynArrayDType)->subDTypep());
     }
-    ASTGEN_MEMBERS_AstWildcardSel;
+    ASTGEN_MEMBERS_AstDynArraySel;
+    const char* broken() const override;
     void numberOperate(V3Number&, const V3Number&, const V3Number&) override { V3ERROR_NA; }
     string emitVerilog() override { return "%k(%l%f[%r])"; }
-    string emitC() override { return "%li%k[%ri]"; }
+    string emitC() override { V3ERROR_NA_RETURN(""); }  // Special cased
     bool cleanOut() const override { return true; }
     bool cleanLhs() const override { return false; }
     bool cleanRhs() const override { return true; }
     bool sizeMattersLhs() const override { return false; }
     bool sizeMattersRhs() const override { return false; }
-    bool isGateOptimizable() const override { return true; }  // esp for V3Const::ifSameAssign
+    bool isGateOptimizable() const override { return true; }
     bool isPredictOptimizable() const override { return false; }
+    int instrCount() const override { return widthInstrs(); }
+};
+class AstQueueSel final : public AstNodeSel {
+    // Element of a queue
+    const bool m_fromBack;  // Index counts back from the last element, as in 'q[$ - index]'
+
+public:
+    AstQueueSel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* bitp, bool fromBack = false)
+        : ASTGEN_SUPER_QueueSel(fl, fromp, bitp)
+        , m_fromBack{fromBack} {
+        dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), QueueDType)->subDTypep());
+    }
+    ASTGEN_MEMBERS_AstQueueSel;
+    const char* broken() const override;
+    void dump(std::ostream& str) const override;
+    void dumpJson(std::ostream& str) const override;
+    void numberOperate(V3Number&, const V3Number&, const V3Number&) override { V3ERROR_NA; }
+    string emitVerilog() override { return m_fromBack ? "%k(%l%f[$ - %r])" : "%k(%l%f[%r])"; }
+    string emitC() override { V3ERROR_NA_RETURN(""); }  // Special cased
+    bool cleanOut() const override { return true; }
+    bool cleanLhs() const override { return false; }
+    bool cleanRhs() const override { return true; }
+    bool sizeMattersLhs() const override { return false; }
+    bool sizeMattersRhs() const override { return false; }
+    bool isGateOptimizable() const override { return !isLValue(); }  // Writes can insert
+    bool isPredictOptimizable() const override { return false; }
+    // Writing one past the end appends
+    bool isPure() override { return AstNodeSel::isPure() && !isLValue(); }
+    bool sameNode(const AstNode* samep) const override {
+        return m_fromBack == VN_DBG_AS(samep, QueueSel)->m_fromBack;
+    }
+    int instrCount() const override { return widthInstrs(); }
+    bool fromBack() const { return m_fromBack; }
+};
+class AstWildcardSel final : public AstNodeSel {
+public:
+    AstWildcardSel(FileLine* fl, AstNodeExpr* fromp, AstNodeExpr* bitp)
+        : ASTGEN_SUPER_WildcardSel(fl, fromp, bitp) {
+        dtypeFrom(VN_AS(fromp->dtypep()->skipRefp(), WildcardArrayDType)->subDTypep());
+    }
+    ASTGEN_MEMBERS_AstWildcardSel;
+    const char* broken() const override;
+    void numberOperate(V3Number&, const V3Number&, const V3Number&) override { V3ERROR_NA; }
+    string emitVerilog() override { return "%k(%l%f[%r])"; }
+    string emitC() override { V3ERROR_NA_RETURN(""); }  // Special cased
+    bool cleanOut() const override { return true; }
+    bool cleanLhs() const override { return false; }
+    bool cleanRhs() const override { return true; }
+    bool sizeMattersLhs() const override { return false; }
+    bool sizeMattersRhs() const override { return false; }
+    bool isGateOptimizable() const override { return !isLValue(); }  // Writes can insert
+    bool isPredictOptimizable() const override { return false; }
+    // Writing a missing element creates it
+    bool isPure() override { return AstNodeSel::isPure() && !isLValue(); }
     bool sameNode(const AstNode* /*samep*/) const override { return true; }
     int instrCount() const override { return widthInstrs(); }
 };
@@ -5206,8 +5333,8 @@ public:
     }
     ASTGEN_MEMBERS_AstConsStruct;
     const char* broken() const override;
-    // The value of the member called 'name'
-    AstNodeExpr* memberValuep(const string& name) const;
+    // The value of the member
+    AstNodeExpr* memberValuep(const AstMemberDType* memberp) const;
 };
 class AstConsWildcard final : public AstNodeCons {
     // Construct a wildcard associative array value, '{key: value, default: value}
@@ -5687,9 +5814,7 @@ public:
     ASTGEN_MEMBERS_AstCastWrap;
     void numberOperate(V3Number& out, const V3Number& lhs) override {
         out.opAssign(lhs);
-        AstNodeDType* const castDTypep = dtypep();
-        out.opCleanTwoStateNumber(castDTypep->isIntegralOrPacked() ? castDTypep->basicp()
-                                                                   : castDTypep);
+        out.opCleanTwoStateNumber(dtypep());
     }
     string emitVerilog() override { return "(%l)"; }
     string emitC() override { V3ERROR_NA_RETURN(""); }
@@ -6599,6 +6724,7 @@ class AstVarXRef final : public AstNodeVarRef {
     string m_name;
     string m_dotted;  // Dotted part of scope the name()'ed reference is under or ""
     string m_inlinedDots;  // Dotted hierarchy flattened out
+    string m_resolvedDotted;  // Resolved scope path relative to the module, from V3LinkDot
     bool m_containsGenBlock = false;  // Contains gen block reference
     bool m_readOnlyModport = false;  // Linked via an input-only modport, until V3LinkLValue
 public:
@@ -6616,6 +6742,8 @@ public:
     void dotted(const string& dotted) { m_dotted = dotted; }
     string inlinedDots() const { return m_inlinedDots; }
     void inlinedDots(const string& flag) { m_inlinedDots = flag; }
+    const string& resolvedDotted() const { return m_resolvedDotted; }
+    void resolvedDotted(const string& path) { m_resolvedDotted = path; }
     bool containsGenBlock() const { return m_containsGenBlock; }
     void containsGenBlock(const bool flag) { m_containsGenBlock = flag; }
     bool readOnlyModport() const { return m_readOnlyModport; }
@@ -6627,7 +6755,8 @@ public:
     bool sameNode(const AstNode* samep) const override {
         const AstVarXRef* asamep = VN_DBG_AS(samep, VarXRef);
         return (selfPointer() == asamep->selfPointer() && varp() == asamep->varp()
-                && name() == asamep->name() && dotted() == asamep->dotted());
+                && name() == asamep->name() && dotted() == asamep->dotted()
+                && resolvedDotted() == asamep->resolvedDotted());
     }
 };
 

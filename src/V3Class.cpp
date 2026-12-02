@@ -83,7 +83,7 @@ class ClassVisitor final : public VNVisitor {
         // Note origName is the same as the class origName so errors look correct
         AstClassPackage* const packagep
             = new AstClassPackage{nodep->fileline(), nodep->origName(), nodep->libname()};
-        packagep->name(nodep->name() + "__Vclpkg");
+        packagep->name(AstClassPackage::nameFromClass(nodep->name()));
         nodep->editCountInc();
         nodep->classOrPackagep(packagep);
         packagep->classp(nodep);
@@ -146,7 +146,7 @@ class ClassVisitor final : public VNVisitor {
                 // have a pointer to it yet
                 m_toScopeMoves.emplace_back(nodep, m_packageScopep);
             }
-            if (!m_ftaskp && (nodep->lifetime().isStatic() || nodep->isParam())) {
+            if (!m_ftaskp && nodep->lifetime().isStatic()) {
                 m_toPackageMoves.emplace_back(nodep, m_classPackagep);
                 // We're really moving the VarScope but we might not
                 // have a pointer to it yet
